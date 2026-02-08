@@ -46,7 +46,11 @@ class SQLExtractor:
         for pattern in self.PATTERNS:
             match = pattern.search(text)
             if match:
-                sql = match.group(1).strip()
+                # Get the matched group (first capture group)
+                if pattern.groups >= 1:
+                    sql = match.group(1).strip()
+                else:
+                    sql = match.group(0).strip()
                 # Clean up common artifacts
                 sql = self._clean_sql(sql)
                 logger.debug(f"Extracted SQL using pattern: {pattern.pattern[:50]}...")
