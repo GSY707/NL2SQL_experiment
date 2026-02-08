@@ -44,7 +44,62 @@
 - [x] 评估器 L2 详细设计 → `文档/项目文档/L2/评估器L2详细设计.md`
 
 ## 阶段5：模块实现 (Implementation)
-- [ ] 待定
+### 5.1 基础模块
+- [x] 数据加载器核心组件
+    - [x] 数据模型 (Sample, SchemaInfo, TableInfo, ColumnInfo)
+    - [x] SchemaParser - Schema 解析器
+    - [x] SchemaSerializer - Schema 序列化器 (支持 create_table, compact, detailed 三种格式)
+    - [x] DBConnector - 数据库连接器
+    - [x] 数据验证工具
+    - [x] BaseDataLoader 抽象基类
+
+### 5.2 数据加载器实现
+- [x] SpiderLoader - Spider 数据集加载器 (含难度计算)
+- [x] BIRDLoader - BIRD 数据集加载器 (含 evidence 处理)
+- [x] CoSQLLoader - CoSQL 数据集加载器 (多轮对话处理)
+- [x] Spider2Loader - Spider 2.0 数据集加载器 (SQLite 后端)
+- [x] Sampler - 采样器 (按难度采样)
+- [x] DataLoaderFactory - 数据加载器工厂
+
+### 5.3 策略执行器实现
+- [x] 基础组件
+    - [x] SQLExtractor - SQL 提取器 (多种正则模式)
+    - [x] PromptBuilder - Prompt 构建器
+    - [x] BaseStrategyExecutor 抽象基类
+- [x] 基础策略
+    - [x] DirectBaseline - 直接生成策略
+    - [x] FewShotBaseline - Few-shot 策略
+    - [x] SelfCorrectionStrategy - 自我纠错策略
+- [x] StrategyFactory - 策略工厂
+- [ ] 高级策略 (后续扩展)
+    - [ ] FewShotProStrategy - 向量检索 Few-shot
+    - [ ] WorkflowStrategy - 工作流策略
+    - [ ] AgentStrategy - Agent 策略
+    - [ ] VannaStrategy - Vanna 框架集成
+
+### 5.4 评估器实现
+- [x] BaseEvalAdapter 抽象基类
+- [x] SpiderAdapter - Spider 评估适配器
+- [x] BIRDAdapter - BIRD 评估适配器
+- [x] CoSQLAdapter - CoSQL 评估适配器
+- [x] Spider2Adapter - Spider 2.0 评估适配器
+- [x] Evaluator - 主评估器 (含按难度统计)
+
+### 5.5 实验运行器实现
+- [x] ExperimentConfig - 实验配置模型
+- [x] LogWriter - 日志写入器 (JSONL 格式, 支持断点续跑)
+- [x] ProgressTracker - 进度追踪器
+- [x] ExperimentRunner - 实验运行器主类
+- [x] CLI 入口 (__main__.py)
+- [ ] RateLimiter - API 限流器 (后续添加)
+
+### 5.6 测试与文档
+- [ ] 数据加载器单元测试
+- [ ] 策略执行器单元测试
+- [ ] 评估器单元测试
+- [ ] 端到端集成测试
+- [ ] 更新开发状况、历史与规划.md
+- [ ] 编写开发报告
 
 ## 阶段6：综合测试与优化 (Final Review)
 - [ ] 待定
