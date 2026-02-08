@@ -1,6 +1,5 @@
 # 配置文件和密钥
 keys.yaml
-config.yaml
 
 # 数据文件夹
 data/

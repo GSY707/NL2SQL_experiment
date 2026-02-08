@@ -1,0 +1,51 @@
+# Global Project Configuration
+
+model:
+  name: "deepseek-v3.2" # Example, verified in later steps
+  api_base: "https://api.deepseek.com/v1" # Example, verified in later steps
+  context_window: 128000
+  thinking_mode: true
+
+evaluation:
+  default_metric: "execution_accuracy" # options: exact_match, execution_accuracy
+  
+dev:
+  debug_mode: true
+  mock_execution: false # If true, sql execution is bypassed
+
+agent:
+  max_steps: 10
+  timeout: 30 # seconds
+
+# --- 以下为 L1 设计阶段规划的配置项 (实现时启用) ---
+
+sampling:
+  enabled: true
+  n_per_difficulty: 100    # 每种难度采样数 (null = 全量)
+  seed: 42                 # 随机种子
+  difficulties: null       # null = 全部难度; 或指定 ["easy", "medium"]
+
+data_loader:
+  spider:
+    split: "dev"           # "dev" | "train"
+  bird:
+    split: "dev"
+  cosql:
+    split: "dev"
+  spider2:
+    split: "lite"
+    backends: ["sqlite"]   # 初期仅支持 SQLite
+
+vector_db:
+  type: "chromadb"                          # 枚举: chromadb | faiss
+  persist_directory: "./data/chromadb"      # 持久化数据目录
+  embedding_function: "default"             # default = ChromaDB 内置 ONNX
+  collection_prefix: "nl2sql"              # Collection 名称前缀
+  n_results: 10                             # 默认返回结果数
+
+logging:
+  log_level: "INFO"              # 枚举: DEBUG | INFO | WARNING | ERROR
+  log_format: "jsonl"            # 实验日志格式
+  console_output: false          # 是否输出到控制台
+  max_schema_context_length: 2000  # schema_context 字段最大字符数 (0=不记录)
+  record_thought: true           # 是否记录 Thinking Mode 思考过程
