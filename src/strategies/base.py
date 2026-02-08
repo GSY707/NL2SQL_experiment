@@ -58,6 +58,7 @@ class BaseStrategyExecutor(ABC):
         """
         start_time = time.time()
         metrics = StrategyMetrics()
+        intermediate = {}  # Initialize to ensure it always exists
         
         try:
             # Execute strategy-specific logic
@@ -86,7 +87,6 @@ class BaseStrategyExecutor(ABC):
             predicted_sql = None
             status = "error"
             error_message = str(e)
-            intermediate = {}
         
         # Update metrics
         metrics.execution_time_ms = int((time.time() - start_time) * 1000)
@@ -97,7 +97,7 @@ class BaseStrategyExecutor(ABC):
             status=status,
             error_message=error_message,
             metrics=metrics,
-            intermediate_outputs=intermediate if 'intermediate' in locals() else {}
+            intermediate_outputs=intermediate
         )
     
     @abstractmethod

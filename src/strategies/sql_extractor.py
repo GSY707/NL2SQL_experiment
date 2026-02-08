@@ -46,10 +46,10 @@ class SQLExtractor:
         for pattern in self.PATTERNS:
             match = pattern.search(text)
             if match:
-                # Get the matched group (first capture group)
-                if pattern.groups >= 1:
+                # Get the matched group (first capture group if available)
+                try:
                     sql = match.group(1).strip()
-                else:
+                except IndexError:
                     sql = match.group(0).strip()
                 # Clean up common artifacts
                 sql = self._clean_sql(sql)

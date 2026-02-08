@@ -20,6 +20,9 @@ from .progress_tracker import ProgressTracker
 
 logger = logging.getLogger(__name__)
 
+# Constants
+DEFAULT_LOG_DIR = "log"
+
 
 class ExperimentRunner:
     """Orchestrates NL2SQL experiments."""
@@ -40,7 +43,7 @@ class ExperimentRunner:
             self.path_config = yaml.safe_load(f)
         
         # Initialize components
-        log_dir = self.config.get("logging", {}).get("root", "log")
+        log_dir = self.config.get("logging", {}).get("root", DEFAULT_LOG_DIR)
         self.log_writer = LogWriter(os.path.join(log_dir, "experiments"))
         self.evaluator = Evaluator(self.path_config)
     
