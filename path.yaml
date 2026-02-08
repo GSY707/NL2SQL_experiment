@@ -1,0 +1,44 @@
+# Path Configuration
+project_root: .
+
+data:
+  root: ./data
+  
+  spider:
+    root: ./data/spider
+    # Standard Spider paths after unpacking
+    train: ./data/spider/train_spider.json
+    dev: ./data/spider/dev.json
+    tables: ./data/spider/tables.json
+    database: ./data/spider/database
+
+  spider2:
+    root: ./data/spider2
+    # Spider 2.0 structure
+    lite: ./data/spider2/spider2-lite
+    snow: ./data/spider2/spider2-snow
+    
+  bird:
+    root: ./data/bird
+    # BIRD structure after unpacking
+    train_root: ./data/bird/train
+    dev_root: ./data/bird/dev
+    train_json: ./data/bird/train/train.json
+    dev_json: ./data/bird/dev/dev.json
+    train_db: ./data/bird/train/train_databases
+    dev_db: ./data/bird/dev/dev_databases
+
+  cosql:
+    root: ./data/cosql
+    # CoSQL paths
+    train: ./data/cosql/sql_state_tracking/cosql_train.json
+    dev: ./data/cosql/sql_state_tracking/cosql_dev.json
+    tables: ./data/cosql/tables.json
+    database: ./data/cosql/database # Uses text-to-sql-data style shared dbs usually, but we will store here
+
+scripts:
+  evaluation: ./src/evaluation
+  
+logging:
+  root: ./log
+  ongoing: ./ongoing_tasks
