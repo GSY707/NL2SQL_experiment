@@ -25,7 +25,7 @@
 
 ## 🚀 当前状态 (Status)
 
-> **当前阶段**: 阶段5 — 模块实现 (Implementation) - **完成**
+> **当前阶段**: 阶段6 — 综合测试与优化 (Final Review) - **进行中**
 
 已完成的里程碑：
 - ✅ 阶段1：项目定义 — 目标、策略、数据集已明确
@@ -33,6 +33,7 @@
 - ✅ 阶段3：L1 模块定义 — 四大核心模块的高层设计完成
 - ✅ 阶段4：L2 模块思路 — 所有模块的详细设计完成
 - ✅ 阶段5：模块实现 — 所有核心功能已实现并通过测试
+- ✅ 阶段6.6：高级策略实现 — FewShotPro, Workflow, Agent, Vanna 全部实现
 
 当前正式代码模块：
 - `src/common/llm_client.py` — 统一 LLM 客户端（GPT-4o-mini / Gemini / DeepSeek）
@@ -118,6 +119,38 @@ python -m src.runner \
   --strategy self_correction \
   --model gpt-4o-mini \
   --n-samples 50
+
+# Few-shot Pro 策略（需要预先构建向量索引）
+python -m src.strategies.build_fewshot_pro_index \
+  --dataset spider --split train --model gpt-4o-mini \
+  --output data/fewshot_pro_chromadb
+
+python -m src.runner \
+  --dataset spider \
+  --strategy fewshot_pro \
+  --model gpt-4o-mini \
+  --n-samples 50
+
+# Workflow 策略（三阶段推理）
+python -m src.runner \
+  --dataset spider \
+  --strategy workflow \
+  --model gpt-4o-mini \
+  --n-samples 50
+
+# Agent 策略（工具使用）
+python -m src.runner \
+  --dataset spider \
+  --strategy agent \
+  --model gpt-4o-mini \
+  --n-samples 50
+
+# Vanna 策略（RAG 框架）
+python -m src.runner \
+  --dataset spider \
+  --strategy vanna \
+  --model gpt-4o-mini \
+  --n-samples 50
 ```
 
 #### 4. 仅评估已有日志
@@ -138,7 +171,7 @@ python -m src.runner \
 | 参数 | 说明 | 示例值 |
 |------|------|--------|
 | `--dataset` | 数据集名称 | `spider`, `bird`, `cosql`, `spider2` |
-| `--strategy` | 策略名称 | `baseline_direct`, `baseline_fewshot`, `self_correction` |
+| `--strategy` | 策略名称 | `baseline_direct`, `baseline_fewshot`, `self_correction`, `fewshot_pro`, `workflow`, `agent`, `vanna` |
 | `--model` | LLM 模型 | `gpt-4o-mini`, `gemini-2.0-flash-lite`, `deepseek-chat` |
 | `--n-samples` | 总样本数 | `100` |
 | `--n-per-difficulty` | 每个难度的样本数 | `20` |
@@ -220,10 +253,10 @@ python -m pytest test/test_integration.py -v
 | Direct Baseline | ✅ | 零样本直接生成 |
 | Few-shot Baseline | ✅ | 基于固定示例的少样本学习 |
 | Self-correction | ✅ | 带执行反馈的自我纠错 |
-| Few-shot Pro | 🔄 | 向量检索相似样本（规划中） |
-| Workflow Strategy | 🔄 | 多步推理工作流（规划中） |
-| Agent Strategy | 🔄 | 工具使用型 Agent（规划中） |
-| Vanna Strategy | 🔄 | Vanna 框架集成（规划中） |
+| Few-shot Pro | ✅ | 向量检索相似样本 (ChromaDB) |
+| Workflow Strategy | ✅ | 三阶段推理工作流 (分析→生成→验证) |
+| Agent Strategy | ✅ | 工具使用型 Agent (execute_sql, inspect_values) |
+| Vanna Strategy | ✅ | Vanna RAG 框架集成 |
 
 ## 💻 开发指南 (Development)
 
@@ -255,6 +288,12 @@ src/
 │   ├── baseline_direct.py
 │   ├── baseline_fewshot.py
 │   ├── self_correction.py
+│   ├── fewshot_selector.py     # Few-shot 示例选择器
+│   ├── fewshot_pro.py          # Few-shot Pro (向量检索)
+│   ├── workflow.py             # Workflow 策略 (三阶段推理)
+│   ├── agent.py                # Agent 策略 (工具使用)
+│   ├── vanna_strategy.py       # Vanna RAG 策略
+│   ├── build_fewshot_pro_index.py  # Few-shot Pro 索引构建脚本
 │   ├── factory.py      # 工厂模式
 │   └── ...
 ├── evaluator/           # 评估器
@@ -271,6 +310,8 @@ src/
     ├── progress_tracker.py  # 进度追踪
     ├── experiment_runner.py # 主运行器
     └── __main__.py     # CLI 入口
+config/
+└── fewshot_examples.yaml   # Few-shot 示例配置
 ```
 
 ## 📝 许可证 (License)

@@ -71,11 +71,11 @@
     - [x] FewShotBaseline - Few-shot 策略
     - [x] SelfCorrectionStrategy - 自我纠错策略
 - [x] StrategyFactory - 策略工厂
-- [ ] 高级策略 (后续扩展)
-    - [ ] FewShotProStrategy - 向量检索 Few-shot
-    - [ ] WorkflowStrategy - 工作流策略
-    - [ ] AgentStrategy - Agent 策略
-    - [ ] VannaStrategy - Vanna 框架集成
+- [x] 高级策略
+    - [x] FewShotProStrategy - 向量检索 Few-shot
+    - [x] WorkflowStrategy - 工作流策略
+    - [x] AgentStrategy - Agent 策略
+    - [x] VannaStrategy - Vanna 框架集成
 
 ### 5.4 评估器实现
 - [x] BaseEvalAdapter 抽象基类
@@ -106,7 +106,7 @@
 
 ## 阶段6：综合测试与优化 (Final Review)
 ### 6.1 集成测试
-- [ ] 端到端实验流程测试
+- [x] 端到端实验流程测试
 - [ ] Spider 数据集完整测试
 - [ ] BIRD 数据集完整测试
 - [ ] CoSQL 数据集完整测试
@@ -138,10 +138,10 @@
 - [ ] 贡献者指南
 
 ### 6.6 高级策略实现
-- [ ] Few-shot Pro - 向量检索增强
-- [ ] Workflow 策略 - 多步推理
-- [ ] Agent 策略 - 工具使用
-- [ ] Vanna 集成 - Vanna 框架
+- [x] Few-shot Pro - 向量检索增强
+- [x] Workflow 策略 - 多步推理
+- [x] Agent 策略 - 工具使用
+- [x] Vanna 集成 - Vanna 框架
 
 ## 阶段7：项目总结 (Final Report)
 - [ ] 最终开发报告

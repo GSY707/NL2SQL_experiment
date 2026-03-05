@@ -1,0 +1,76 @@
+# Few-shot Examples Configuration
+# Used by FewShotBaseline and FewShotProStrategy
+# Format: dataset -> difficulty -> list of {question, sql, db_id}
+
+spider:
+  easy:
+    - question: "How many singers do we have?"
+      sql: "SELECT count(*) FROM singer"
+      db_id: "concert_singer"
+    - question: "List all stadium names."
+      sql: "SELECT name FROM stadium"
+      db_id: "concert_singer"
+    - question: "What are the names of all the countries?"
+      sql: "SELECT Country_name FROM country"
+      db_id: "world_1"
+  medium:
+    - question: "Show concert names and their themes."
+      sql: "SELECT concert_name, theme FROM concert"
+      db_id: "concert_singer"
+    - question: "Find the number of pets for each student."
+      sql: "SELECT T1.fname, count(*) FROM student AS T1 JOIN has_pet AS T2 ON T1.stuid = T2.stuid GROUP BY T1.stuid"
+      db_id: "pets_1"
+    - question: "What is the average salary for each department?"
+      sql: "SELECT dept_name, AVG(salary) FROM instructor GROUP BY dept_name"
+      db_id: "college_2"
+  hard:
+    - question: "For each stadium, show its name and the number of concerts held there."
+      sql: "SELECT T1.name, count(*) FROM stadium AS T1 JOIN concert AS T2 ON T1.stadium_id = T2.stadium_id GROUP BY T1.stadium_id"
+      db_id: "concert_singer"
+    - question: "What are the names of the countries that have a city with population greater than 150000?"
+      sql: "SELECT DISTINCT T1.Name FROM country AS T1 JOIN city AS T2 ON T1.Code = T2.CountryCode WHERE T2.Population > 150000"
+      db_id: "world_1"
+  extra:
+    - question: "Find the names of stadiums that have more than the average number of concerts."
+      sql: "SELECT T1.name FROM stadium AS T1 JOIN concert AS T2 ON T1.stadium_id = T2.stadium_id GROUP BY T1.stadium_id HAVING count(*) > (SELECT avg(cnt) FROM (SELECT count(*) AS cnt FROM concert GROUP BY stadium_id))"
+      db_id: "concert_singer"
+
+bird:
+  simple:
+    - question: "What is the average age of students?"
+      sql: "SELECT AVG(age) FROM students"
+      db_id: "school"
+    - question: "How many accounts are there?"
+      sql: "SELECT count(*) FROM account"
+      db_id: "financial"
+  moderate:
+    - question: "List students who scored above 90."
+      sql: "SELECT name FROM students WHERE score > 90"
+      db_id: "school"
+    - question: "Find all clients who have more than 2 accounts."
+      sql: "SELECT client_id FROM account GROUP BY client_id HAVING count(*) > 2"
+      db_id: "financial"
+  challenging:
+    - question: "For each class, show the class name and the average score of students."
+      sql: "SELECT c.class_name, AVG(s.total_score) FROM classes AS c JOIN students AS s ON c.class_id = s.class_id GROUP BY c.class_id"
+      db_id: "school"
+
+cosql:
+  easy:
+    - question: "How many items are available?"
+      sql: "SELECT count(*) FROM items"
+      db_id: "store_1"
+  medium:
+    - question: "What are the most popular categories?"
+      sql: "SELECT category, count(*) FROM items GROUP BY category ORDER BY count(*) DESC"
+      db_id: "store_1"
+
+spider2:
+  easy:
+    - question: "How many records are there?"
+      sql: "SELECT count(*) FROM data"
+      db_id: "sample_db"
+  medium:
+    - question: "What are the top 5 entries by value?"
+      sql: "SELECT * FROM data ORDER BY value DESC LIMIT 5"
+      db_id: "sample_db"

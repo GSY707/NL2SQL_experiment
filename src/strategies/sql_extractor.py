@@ -16,11 +16,11 @@ class SQLExtractor:
     
     # Regex patterns for SQL extraction (ordered by priority)
     PATTERNS = [
-        # Pattern 1: Markdown SQL code block
-        re.compile(r"```sql\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE),
+        # Pattern 1: Markdown SQL/SQLite code block
+        re.compile(r"```(?:sql|sqlite)\s+(.*?)\s*```", re.DOTALL | re.IGNORECASE),
         
-        # Pattern 2: Generic code block
-        re.compile(r"```\s*(SELECT.*?)\s*```", re.DOTALL | re.IGNORECASE),
+        # Pattern 2: Generic code block containing SQL
+        re.compile(r"```\s*((?:SELECT|WITH|INSERT|UPDATE|DELETE).*?)\s*```", re.DOTALL | re.IGNORECASE),
         
         # Pattern 3: SQL with prefix (e.g., "SQL:", "Query:")
         re.compile(r"(?:SQL|Query|Answer):\s*(SELECT.*?)(?:\n\n|\Z)", re.DOTALL | re.IGNORECASE),

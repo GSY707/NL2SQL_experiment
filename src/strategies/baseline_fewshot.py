@@ -9,6 +9,7 @@ from typing import Any
 
 from ..data_loader.models import Sample
 from .base import BaseStrategyExecutor
+from .fewshot_selector import FewShotExampleSelector
 from .models import StrategyMetrics
 from .prompt_builder import PromptBuilder
 
@@ -17,6 +18,15 @@ logger = logging.getLogger(__name__)
 
 class FewShotBaseline(BaseStrategyExecutor):
     """Few-shot baseline strategy with fixed examples."""
+
+    def __init__(self, config: dict[str, Any]):
+        super().__init__(config)
+        examples_path = (
+            config.get("strategies", {})
+            .get("fewshot", {})
+            .get("example_source")
+        )
+        self._selector = FewShotExampleSelector(examples_path=examples_path)
     
     def get_strategy_name(self) -> str:
         return "baseline_fewshot"
@@ -63,12 +73,24 @@ class FewShotBaseline(BaseStrategyExecutor):
         strategy_config: dict[str, Any]
     ) -> list[dict]:
         """
-        Get few-shot examples for the sample.
-        
-        This is a simplified implementation that returns empty examples.
-        A full implementation would load examples from a file or database.
+        Get few-shot examples for the sample via FewShotExampleSelector.
         """
-        # TODO: Implement example loading from configured source
-        # For now, return empty list
-        logger.warning("Few-shot examples not implemented, using empty list")
-        return []
+        fewshot_cfg = strategy_config.get("strategies", {}).get("fewshot", {})
+        n = fewshot_cfg.get("n_examples", 3)
+        selection_strategy = fewshot_cfg.get("selection_strategy", "by_difficulty")
+
+        difficulty = sample.difficulty if selection_strategy == "by_difficulty" else None
+
+        examples = self._selector.select(
+            dataset=sample.dataset,
+            difficulty=difficulty,
+            n=n,
+        )
+
+        if not examples:
+            logger.warning(
+                f"No few-shot examples available for dataset='{sample.dataset}' "
+                f"difficulty='{difficulty}'. Using empty list."
+            )
+
+        return examples

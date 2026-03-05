@@ -7,8 +7,9 @@ from google.genai import types
 from openai import OpenAI
 
 class UnifiedLLMClient:
-    def __init__(self, model_name="gpt-4o-mini"):
+    def __init__(self, model_name="gpt-4o-mini", config=None):
         self.model_name = model_name
+        self.config = config or {}
         self._load_keys()
         
         # Initialize OpenAI client for DeepSeek Direct
@@ -16,6 +17,25 @@ class UnifiedLLMClient:
              self.deepseek_client = OpenAI(api_key=self.deepseek_key, base_url="https://api.deepseek.com")
         else:
              self.deepseek_client = None
+
+    def generate(self, system_prompt: str, user_prompt: str, temperature: float = 0.0) -> str:
+        """
+        Generate response from system + user prompts.
+        Compatible interface for strategy executors.
+        
+        Args:
+            system_prompt: System prompt
+            user_prompt: User prompt
+            temperature: Temperature for generation
+            
+        Returns:
+            Response text string
+        """
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": user_prompt})
+        return self.call_chat(messages, temperature=temperature)
 
     def _load_keys(self):
         # Path relative to project root. Assuming this file is in src/common/

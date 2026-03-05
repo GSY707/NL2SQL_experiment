@@ -49,3 +49,35 @@ logging:
   console_output: false          # 是否输出到控制台
   max_schema_context_length: 2000  # schema_context 字段最大字符数 (0=不记录)
   record_thought: true           # 是否记录 Thinking Mode 思考过程
+
+strategies:
+  # Schema 处理
+  schema_format: "create_table"        # create_table | compact | detailed
+  max_schema_tokens: 4000
+  schema_truncation_enabled: true
+
+  # Few-shot Baseline 配置
+  fewshot:
+    n_examples: 3
+    example_source: "config/fewshot_examples.yaml"
+    selection_strategy: "by_difficulty"   # by_difficulty | random | mixed
+
+  # Few-shot Pro 配置 (向量检索)
+  fewshot_pro:
+    index_path: "data/fewshot_pro_chromadb"
+    n_results: 1
+    similarity_threshold: 0.0
+
+  # Agent 配置
+  agent:
+    max_steps: 8
+    enable_inspect_values: true
+    enable_execute_sql: true
+
+  # Vanna 配置
+  vanna:
+    train_with_ddl: true
+    train_with_documentation: true
+    train_with_sql: true
+    max_sql_examples: 10
+    chromadb_path: "data/vanna_chromadb"
