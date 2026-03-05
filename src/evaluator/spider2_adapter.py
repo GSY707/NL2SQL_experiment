@@ -1,12 +1,13 @@
 """
 Spider 2.0 Evaluation Adapter
 
-Adapter for evaluating Spider 2.0 dataset predictions.
+Adapter for evaluating Spider 2.0 dataset predictions using direct SQL execution.
 """
 
 import logging
 import os
-import sys
+import sqlite3
+import threading
 from typing import Any
 
 from .base import BaseEvalAdapter
@@ -15,29 +16,38 @@ from .models import EvalResult
 logger = logging.getLogger(__name__)
 
 
+def _execute_sql_spider2(db_path: str, sql: str, timeout: int = 30):
+    """Execute SQL on a database and return results with timeout protection."""
+    result_container = {"result": None, "error": None}
+    
+    def _run():
+        try:
+            conn = sqlite3.connect(db_path)
+            conn.execute(f"PRAGMA busy_timeout = {timeout * 1000}")
+            cursor = conn.cursor()
+            cursor.execute(sql)
+            result_container["result"] = cursor.fetchall()
+            conn.close()
+        except Exception as e:
+            result_container["error"] = e
+    
+    thread = threading.Thread(target=_run)
+    thread.start()
+    thread.join(timeout=timeout)
+    
+    if thread.is_alive():
+        raise TimeoutError(f"SQL execution timed out after {timeout}s")
+    if result_container["error"]:
+        raise result_container["error"]
+    return result_container["result"]
+
+
 class Spider2Adapter(BaseEvalAdapter):
     """Evaluation adapter for Spider 2.0 dataset."""
     
     def __init__(self, path_config: dict[str, Any]):
         super().__init__(path_config)
-        
-        # Import Spider 2.0 evaluation module
-        try:
-            eval_path = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)),
-                "evaluation",
-                "spider2"
-            )
-            if eval_path not in sys.path:
-                sys.path.insert(0, eval_path)
-            
-            from evaluate import evaluate_one
-            
-            self.evaluate_one = evaluate_one
-            logger.info("Spider 2.0 evaluator initialized")
-        except Exception as e:
-            logger.error(f"Failed to initialize Spider 2.0 evaluator: {e}")
-            self.evaluate_one = None
+        logger.info("Spider 2.0 evaluator initialized (execution-based)")
     
     def get_dataset_name(self) -> str:
         return "spider2"
@@ -50,32 +60,38 @@ class Spider2Adapter(BaseEvalAdapter):
         db_path: str,
         **kwargs
     ) -> EvalResult:
-        """Evaluate a single Spider 2.0 prediction."""
+        """Evaluate a single Spider 2.0 prediction via execution comparison."""
         sample_id = kwargs.get("sample_id", "unknown")
         
-        if not self.evaluate_one:
-            return EvalResult(
-                sample_id=sample_id,
-                execution_match=False,
-                error="Evaluator not initialized"
-            )
-        
         try:
-            # Use Spider 2.0 evaluator
-            result = self.evaluate_one(
-                predicted_sql=pred_sql,
-                ground_truth_sql=gold_sql,
-                db_path=db_path
-            )
+            if not db_path or not os.path.exists(db_path):
+                return EvalResult(
+                    sample_id=sample_id,
+                    execution_match=False,
+                    error=f"Database not found: {db_path}"
+                )
             
-            # Spider 2.0 typically returns execution match
-            execution_match = result.get("execution_match", False)
+            # Execute gold SQL
+            gold_result = _execute_sql_spider2(db_path, gold_sql)
+            
+            # Execute predicted SQL
+            try:
+                pred_result = _execute_sql_spider2(db_path, pred_sql)
+            except Exception as e:
+                return EvalResult(
+                    sample_id=sample_id,
+                    execution_match=False,
+                    exact_match=None,
+                    error=f"Predicted SQL execution error: {e}"
+                )
+            
+            # Compare results (order-insensitive)
+            execution_match = set(gold_result) == set(pred_result)
             
             return EvalResult(
                 sample_id=sample_id,
                 execution_match=execution_match,
                 exact_match=None,
-                metadata=result
             )
             
         except Exception as e:

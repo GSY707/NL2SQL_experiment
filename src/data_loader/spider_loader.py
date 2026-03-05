@@ -4,6 +4,7 @@ Spider Dataset Loader
 Loads data from the Spider dataset.
 """
 
+import importlib.util
 import json
 import logging
 import os
@@ -55,8 +56,24 @@ class SpiderLoader(BaseDataLoader):
             if eval_path not in sys.path:
                 sys.path.insert(0, eval_path)
             
-            from evaluation import Evaluator as SpiderEvaluator
-            from process_sql import get_schema, get_sql
+            # Use importlib to load evaluation.py by file path
+            spec = importlib.util.spec_from_file_location(
+                "spider_evaluation_for_loader",
+                os.path.join(eval_path, "evaluation.py")
+            )
+            eval_module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(eval_module)
+            SpiderEvaluator = eval_module.Evaluator
+            
+            # Load process_sql module as well
+            ps_spec = importlib.util.spec_from_file_location(
+                "process_sql_for_loader",
+                os.path.join(eval_path, "process_sql.py")
+            )
+            ps_module = importlib.util.module_from_spec(ps_spec)
+            ps_spec.loader.exec_module(ps_module)
+            get_schema = ps_module.get_schema
+            get_sql = ps_module.get_sql
             
             evaluator = SpiderEvaluator()
             has_evaluator = True

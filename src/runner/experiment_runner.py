@@ -59,12 +59,23 @@ class ExperimentRunner:
         """
         logger.info(f"Starting experiment: {exp_config.dataset} / {exp_config.strategy} / {exp_config.model}")
         
+        # Override sampling config with CLI parameters if provided
+        effective_config = dict(self.config)
+        if exp_config.n_per_difficulty is not None or exp_config.difficulties is not None:
+            sampling_override = dict(effective_config.get("sampling", {}))
+            if exp_config.n_per_difficulty is not None:
+                sampling_override["n_per_difficulty"] = exp_config.n_per_difficulty
+            if exp_config.difficulties is not None:
+                sampling_override["difficulties"] = exp_config.difficulties
+            sampling_override["seed"] = exp_config.seed
+            effective_config["sampling"] = sampling_override
+        
         # Load dataset
         logger.info("Loading dataset...")
         bundle = DataLoaderFactory.load_dataset(
             exp_config.dataset,
             self.path_config,
-            self.config,
+            effective_config,
             apply_sampling=True
         )
         samples = bundle.samples

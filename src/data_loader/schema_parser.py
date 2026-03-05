@@ -44,7 +44,14 @@ class SchemaParser:
         table_names = db_entry["table_names_original"]
         column_names = db_entry["column_names_original"]
         column_types = db_entry["column_types"]
-        primary_keys = set(db_entry.get("primary_keys", []))
+        primary_keys_raw = db_entry.get("primary_keys", [])
+        # Handle composite primary keys (lists within the list)
+        primary_keys = set()
+        for pk in primary_keys_raw:
+            if isinstance(pk, list):
+                primary_keys.update(pk)
+            else:
+                primary_keys.add(pk)
         foreign_keys_raw = db_entry.get("foreign_keys", [])
         
         # Parse column descriptions if available (BIRD)

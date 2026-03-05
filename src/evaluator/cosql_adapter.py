@@ -1,12 +1,13 @@
 """
 CoSQL Evaluation Adapter
 
-Adapter for evaluating CoSQL dataset predictions.
+Adapter for evaluating CoSQL dataset predictions using direct SQL execution.
 """
 
 import logging
 import os
-import sys
+import sqlite3
+import threading
 from typing import Any
 
 from .base import BaseEvalAdapter
@@ -15,44 +16,39 @@ from .models import EvalResult
 logger = logging.getLogger(__name__)
 
 
+def _execute_sql_cosql(db_path: str, sql: str, timeout: int = 30):
+    """Execute SQL on a database and return results with timeout protection."""
+    result_container = {"result": None, "error": None}
+    
+    def _run():
+        try:
+            conn = sqlite3.connect(db_path)
+            conn.execute(f"PRAGMA busy_timeout = {timeout * 1000}")
+            cursor = conn.cursor()
+            cursor.execute(sql)
+            result_container["result"] = cursor.fetchall()
+            conn.close()
+        except Exception as e:
+            result_container["error"] = e
+    
+    thread = threading.Thread(target=_run)
+    thread.start()
+    thread.join(timeout=timeout)
+    
+    if thread.is_alive():
+        raise TimeoutError(f"SQL execution timed out after {timeout}s")
+    if result_container["error"]:
+        raise result_container["error"]
+    return result_container["result"]
+
+
 class CoSQLAdapter(BaseEvalAdapter):
     """Evaluation adapter for CoSQL dataset."""
     
     def __init__(self, path_config: dict[str, Any]):
         super().__init__(path_config)
-        
-        # Import CoSQL evaluation module (uses Spider's evaluation)
-        try:
-            eval_path = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)),
-                "evaluation",
-                "cosql"
-            )
-            if eval_path not in sys.path:
-                sys.path.insert(0, eval_path)
-            
-            from evaluation import evaluate
-            
-            self.evaluate_func = evaluate
-            logger.info("CoSQL evaluator initialized")
-        except Exception as e:
-            logger.warning(f"Failed to initialize CoSQL evaluator: {e}, falling back to Spider evaluator")
-            # Fallback to Spider evaluator
-            spider_eval_path = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)),
-                "evaluation",
-                "spider"
-            )
-            if spider_eval_path not in sys.path:
-                sys.path.insert(0, spider_eval_path)
-            
-            try:
-                from evaluation import Evaluator as SpiderEvaluator
-                self.spider_evaluator = SpiderEvaluator()
-                self.evaluate_func = None
-            except:
-                self.spider_evaluator = None
-                self.evaluate_func = None
+        self.db_dir = path_config.get("database", "")
+        logger.info("CoSQL evaluator initialized (execution-based)")
     
     def get_dataset_name(self) -> str:
         return "cosql"
@@ -65,34 +61,45 @@ class CoSQLAdapter(BaseEvalAdapter):
         db_path: str,
         **kwargs
     ) -> EvalResult:
-        """Evaluate a single CoSQL prediction."""
+        """Evaluate a single CoSQL prediction via execution comparison."""
         sample_id = kwargs.get("sample_id", "unknown")
         
         try:
-            # Use Spider-style evaluation for individual turns
-            if hasattr(self, 'spider_evaluator') and self.spider_evaluator:
-                db_dir = os.path.dirname(db_path)
-                
-                execution_match, exact_match = self.spider_evaluator.evaluate_one(
-                    gold=gold_sql,
-                    predict=pred_sql,
-                    db_name=db_id,
-                    db_dir=db_dir,
-                    etype="exec",
-                    kmaps=getattr(self.spider_evaluator, 'kmaps', {})
-                )
-                
-                return EvalResult(
-                    sample_id=sample_id,
-                    execution_match=execution_match,
-                    exact_match=exact_match
-                )
-            else:
+            # Determine database path
+            if not db_path or not os.path.exists(db_path):
+                db_path = os.path.join(self.db_dir, db_id, f"{db_id}.sqlite")
+            
+            if not os.path.exists(db_path):
                 return EvalResult(
                     sample_id=sample_id,
                     execution_match=False,
-                    error="Evaluator not initialized"
+                    exact_match=False,
+                    error=f"Database not found: {db_path}"
                 )
+            
+            # Execute gold SQL
+            gold_result = _execute_sql_cosql(db_path, gold_sql)
+            
+            # Execute predicted SQL
+            try:
+                pred_result = _execute_sql_cosql(db_path, pred_sql)
+            except Exception as e:
+                return EvalResult(
+                    sample_id=sample_id,
+                    execution_match=False,
+                    exact_match=False,
+                    error=f"Predicted SQL execution error: {e}"
+                )
+            
+            # Compare results (order-insensitive)
+            execution_match = set(gold_result) == set(pred_result)
+            exact_match = pred_sql.strip().lower() == gold_sql.strip().lower()
+            
+            return EvalResult(
+                sample_id=sample_id,
+                execution_match=execution_match,
+                exact_match=exact_match
+            )
             
         except Exception as e:
             logger.error(f"Evaluation error for {sample_id}: {e}")
