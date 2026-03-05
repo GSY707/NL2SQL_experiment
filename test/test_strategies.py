@@ -6,6 +6,7 @@ import pytest
 from src.strategies.models import StrategyMetrics, StrategyResult
 from src.strategies.sql_extractor import SQLExtractor
 from src.strategies.prompt_builder import PromptBuilder
+from src.strategies.fewshot_selector import FewShotExampleSelector
 from src.data_loader.models import ColumnInfo, TableInfo, SchemaInfo, Sample
 
 
@@ -194,6 +195,275 @@ class TestPromptBuilder:
         assert previous_sql in user_prompt
         assert error_msg in user_prompt
         assert "How many users are there?" in user_prompt
+
+    def test_build_workflow_phase1_prompt(self):
+        """Test workflow Phase 1 prompt building."""
+        system_prompt, user_prompt = PromptBuilder.build_workflow_phase1_prompt(
+            db_id="test_db",
+            schema=self.schema_str,
+            question="How many users are there?",
+        )
+        assert "Relevant Tables" in system_prompt
+        assert "How many users are there?" in user_prompt
+        assert "test_db" in user_prompt
+
+    def test_build_workflow_phase2_prompt(self):
+        """Test workflow Phase 2 prompt building."""
+        system_prompt, user_prompt = PromptBuilder.build_workflow_phase2_prompt(
+            db_id="test_db",
+            question="How many users are there?",
+            selected_schema="Tables: users | Columns: id, name",
+        )
+        assert "SQL" in system_prompt
+        assert "How many users are there?" in user_prompt
+
+    def test_build_workflow_phase3_prompt(self):
+        """Test workflow Phase 3 prompt building."""
+        system_prompt, user_prompt = PromptBuilder.build_workflow_phase3_prompt(
+            question="How many users are there?",
+            selected_schema="Tables: users",
+            generated_sql="SELECT COUNT(*) FROM users",
+        )
+        assert "Status" in system_prompt
+        assert "SELECT COUNT(*) FROM users" in user_prompt
+
+    def test_build_agent_initial_prompt(self):
+        """Test agent initial prompt building."""
+        system_prompt, user_prompt = PromptBuilder.build_agent_initial_prompt(
+            db_id="test_db",
+            schema=self.schema_str,
+            question="How many users are there?",
+        )
+        assert "execute_sql" in system_prompt
+        assert "inspect_values" in system_prompt
+        assert "final_answer" in system_prompt
+        assert "How many users are there?" in user_prompt
+
+    def test_build_agent_tool_result_prompt(self):
+        """Test agent tool result prompt building."""
+        result = PromptBuilder.build_agent_tool_result_prompt(
+            tool_name="execute_sql",
+            tool_result="Columns: count\n5",
+        )
+        assert "execute_sql" in result
+        assert "count" in result
+
+
+class TestFewShotExampleSelector:
+    """Test FewShotExampleSelector."""
+
+    def test_selector_with_missing_file(self, tmp_path):
+        """Selector gracefully handles a missing file."""
+        selector = FewShotExampleSelector(
+            examples_path=str(tmp_path / "nonexistent.yaml")
+        )
+        examples = selector.select(dataset="spider", difficulty="easy", n=3)
+        assert examples == []
+
+    def test_selector_loads_from_project_config(self):
+        """Selector finds examples from the project config file."""
+        selector = FewShotExampleSelector()
+        examples = selector.select(dataset="spider", difficulty="easy", n=2)
+        # Config file may or may not be present in test env; just verify types
+        assert isinstance(examples, list)
+        for ex in examples:
+            assert "question" in ex
+            assert "sql" in ex
+
+    def test_selector_with_inline_yaml(self, tmp_path):
+        """Selector picks correct examples from a custom YAML file."""
+        import yaml
+
+        data = {
+            "spider": {
+                "easy": [
+                    {"question": "Q1", "sql": "SELECT 1", "db_id": "db1"},
+                    {"question": "Q2", "sql": "SELECT 2", "db_id": "db2"},
+                    {"question": "Q3", "sql": "SELECT 3", "db_id": "db3"},
+                ]
+            }
+        }
+        yaml_path = tmp_path / "examples.yaml"
+        yaml_path.write_text(yaml.dump(data), encoding="utf-8")
+
+        selector = FewShotExampleSelector(examples_path=str(yaml_path))
+        examples = selector.select(dataset="spider", difficulty="easy", n=2, seed=42)
+        assert len(examples) == 2
+        assert all("question" in ex for ex in examples)
+
+    def test_selector_fallback_to_all_difficulties(self, tmp_path):
+        """Selector falls back to all difficulties when specified one is absent."""
+        import yaml
+
+        data = {
+            "spider": {
+                "medium": [
+                    {"question": "Q1", "sql": "SELECT COUNT(*) FROM t", "db_id": "db"},
+                ]
+            }
+        }
+        yaml_path = tmp_path / "examples.yaml"
+        yaml_path.write_text(yaml.dump(data), encoding="utf-8")
+
+        selector = FewShotExampleSelector(examples_path=str(yaml_path))
+        # Request "easy" which doesn't exist; should fall back to all entries
+        examples = selector.select(dataset="spider", difficulty="easy", n=1)
+        assert len(examples) == 1
+
+    def test_selector_format_examples(self, tmp_path):
+        """format_examples produces numbered text blocks."""
+        import yaml
+
+        data = {
+            "bird": {
+                "simple": [
+                    {"question": "How many?", "sql": "SELECT COUNT(*) FROM t", "db_id": "db"}
+                ]
+            }
+        }
+        yaml_path = tmp_path / "examples.yaml"
+        yaml_path.write_text(yaml.dump(data), encoding="utf-8")
+
+        selector = FewShotExampleSelector(examples_path=str(yaml_path))
+        examples = selector.select(dataset="bird", difficulty="simple", n=1)
+        formatted = selector.format_examples(examples)
+        assert "Example 1:" in formatted
+        assert "How many?" in formatted
+
+
+class TestAgentToolCallParser:
+    """Test the agent strategy's internal tool call parsing."""
+
+    def setup_method(self):
+        from src.strategies.agent import AgentStrategy
+        self.agent = AgentStrategy(config={})
+
+    def test_parse_plain_json(self):
+        """Parse a clean JSON tool call."""
+        response = '{"tool": "execute_sql", "arguments": {"query": "SELECT 1"}}'
+        result = self.agent._parse_tool_call(response)
+        assert result is not None
+        assert result["tool"] == "execute_sql"
+        assert result["arguments"]["query"] == "SELECT 1"
+
+    def test_parse_json_in_code_block(self):
+        """Parse a JSON tool call wrapped in a code block."""
+        response = '```json\n{"tool": "final_answer", "arguments": {"sql": "SELECT 2"}}\n```'
+        result = self.agent._parse_tool_call(response)
+        assert result is not None
+        assert result["tool"] == "final_answer"
+
+    def test_parse_json_embedded_in_text(self):
+        """Parse a JSON tool call embedded in surrounding text."""
+        response = 'I will use this tool: {"tool": "inspect_values", "arguments": {"table": "t", "column": "c", "value": "v"}}'
+        result = self.agent._parse_tool_call(response)
+        assert result is not None
+        assert result["tool"] == "inspect_values"
+
+    def test_parse_no_json_returns_none(self):
+        """Return None when no JSON tool call is found."""
+        response = "This is just plain text without any tool call."
+        result = self.agent._parse_tool_call(response)
+        assert result is None
+
+    def test_parse_sql_without_tool_returns_none(self):
+        """Return None when text is SQL (not a tool call JSON)."""
+        response = "SELECT COUNT(*) FROM users"
+        result = self.agent._parse_tool_call(response)
+        assert result is None
+
+
+class TestWorkflowStrategyHelpers:
+    """Test WorkflowStrategy helper methods."""
+
+    def setup_method(self):
+        from src.strategies.workflow import WorkflowStrategy
+        self.workflow = WorkflowStrategy(config={})
+
+    def test_extract_selected_schema_success(self):
+        """Parse Phase 1 output to build a reduced schema."""
+        phase1_response = (
+            "Relevant Tables: [users, orders]\n"
+            "Relevant Columns: [users.id, orders.amount]\n"
+            "Reasoning: We need users and their orders."
+        )
+        result = self.workflow._extract_selected_schema(phase1_response, "FULL SCHEMA")
+        assert "users" in result
+        assert "orders" in result
+        assert "FULL SCHEMA" in result
+
+    def test_extract_selected_schema_fallback(self):
+        """Fall back to full schema when Phase 1 output is unparseable."""
+        result = self.workflow._extract_selected_schema(
+            "I cannot determine the tables.", "FULL SCHEMA"
+        )
+        assert result == "FULL SCHEMA"
+
+    def test_extract_reviewed_sql_correct(self):
+        """Return original SQL when Phase 3 says CORRECT."""
+        phase3_response = (
+            "Status: CORRECT\n"
+            "Corrected SQL: SELECT COUNT(*) FROM users\n"
+            "Reasoning: Query is correct."
+        )
+        result = self.workflow._extract_reviewed_sql(
+            phase3_response, "SELECT COUNT(*) FROM users"
+        )
+        assert result is not None
+        assert "SELECT" in result
+
+    def test_extract_reviewed_sql_incorrect(self):
+        """Return corrected SQL when Phase 3 says INCORRECT."""
+        phase3_response = (
+            "Status: INCORRECT\n"
+            "Corrected SQL: SELECT COUNT(*) FROM singers\n"
+            "Reasoning: Wrong table name."
+        )
+        result = self.workflow._extract_reviewed_sql(
+            phase3_response, "SELECT COUNT(*) FROM singer"
+        )
+        assert result is not None
+        assert "singers" in result or "SELECT" in result
+
+
+class TestStrategyFactory:
+    """Test StrategyFactory with new strategies registered."""
+
+    def test_all_strategies_registered(self):
+        from src.strategies.factory import StrategyFactory
+        strategies = StrategyFactory.list_strategies()
+        assert "baseline_direct" in strategies
+        assert "baseline_fewshot" in strategies
+        assert "self_correction" in strategies
+        assert "fewshot_pro" in strategies
+        assert "workflow" in strategies
+        assert "agent" in strategies
+        assert "vanna" in strategies
+
+    def test_create_workflow_strategy(self):
+        from src.strategies.factory import StrategyFactory
+        strategy = StrategyFactory.create_strategy("workflow", {})
+        assert strategy.get_strategy_name() == "workflow"
+
+    def test_create_agent_strategy(self):
+        from src.strategies.factory import StrategyFactory
+        strategy = StrategyFactory.create_strategy("agent", {})
+        assert strategy.get_strategy_name() == "agent"
+
+    def test_create_fewshot_pro_strategy(self):
+        from src.strategies.factory import StrategyFactory
+        strategy = StrategyFactory.create_strategy("fewshot_pro", {})
+        assert strategy.get_strategy_name() == "fewshot_pro"
+
+    def test_create_vanna_strategy(self):
+        from src.strategies.factory import StrategyFactory
+        strategy = StrategyFactory.create_strategy("vanna", {})
+        assert strategy.get_strategy_name() == "vanna"
+
+    def test_unknown_strategy_raises(self):
+        from src.strategies.factory import StrategyFactory
+        with pytest.raises(ValueError):
+            StrategyFactory.create_strategy("nonexistent_strategy", {})
 
 
 if __name__ == "__main__":

@@ -11,6 +11,10 @@ from .base import BaseStrategyExecutor
 from .baseline_direct import DirectBaseline
 from .baseline_fewshot import FewShotBaseline
 from .self_correction import SelfCorrectionStrategy
+from .fewshot_pro import FewShotProStrategy
+from .workflow import WorkflowStrategy
+from .agent import AgentStrategy
+from .vanna_strategy import VannaStrategy
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +26,10 @@ class StrategyFactory:
         "baseline_direct": DirectBaseline,
         "baseline_fewshot": FewShotBaseline,
         "self_correction": SelfCorrectionStrategy,
-        # More strategies can be added here
+        "fewshot_pro": FewShotProStrategy,
+        "workflow": WorkflowStrategy,
+        "agent": AgentStrategy,
+        "vanna": VannaStrategy,
     }
     
     @staticmethod
