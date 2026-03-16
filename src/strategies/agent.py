@@ -20,22 +20,18 @@ import re
 from typing import Any
 
 from ..data_loader.models import Sample
-from ..data_loader.db_connector import DBConnector
 from .base import BaseStrategyExecutor
 from .models import StrategyMetrics
 from .prompt_builder import PromptBuilder
 
 logger = logging.getLogger(__name__)
 
-# Maximum rows returned by execute_sql to keep context manageable
-_MAX_ROWS = 5
-
 
 class AgentStrategy(BaseStrategyExecutor):
     """Tool-using agent strategy for NL2SQL."""
 
     def get_strategy_name(self) -> str:
-        return "agent"
+        return "agent_heuristic"
 
     def _execute_strategy(
         self,
@@ -156,64 +152,6 @@ class AgentStrategy(BaseStrategyExecutor):
         }
 
         return final_sql, intermediate
-
-    # ------------------------------------------------------------------
-    # Tool implementations
-    # ------------------------------------------------------------------
-
-    def _tool_execute_sql(self, query: str, db_path: str) -> str:
-        """Execute a SQL query and return results or error as string."""
-        if not query:
-            return "Error: empty query"
-        try:
-            with DBConnector(db_path) as conn:
-                rows, columns = conn.execute(query, timeout=10)
-            if not rows:
-                return "Query executed successfully. Result: (empty)"
-            header = " | ".join(columns)
-            result_rows = [" | ".join(str(v) for v in row) for row in rows[:_MAX_ROWS]]
-            summary = f"Columns: {header}\n" + "\n".join(result_rows)
-            if len(rows) > _MAX_ROWS:
-                summary += f"\n... ({len(rows) - _MAX_ROWS} more rows)"
-            return summary
-        except Exception as exc:
-            return f"Error: {exc}"
-
-    def _tool_inspect_values(
-        self, table: str, column: str, value: str, db_path: str
-    ) -> str:
-        """Check whether a value exists in a table column."""
-        if not table or not column or not value:
-            return "Error: table, column, and value are all required."
-
-        # Validate identifier names to prevent injection via table/column names.
-        # SQLite identifiers may contain letters, digits, underscores, or be any
-        # non-empty string when double-quoted; we allow the safe subset here.
-        import re as _re
-        if not _re.match(r"^[A-Za-z_][A-Za-z0-9_ ]*$", table) or not _re.match(
-            r"^[A-Za-z_][A-Za-z0-9_ ]*$", column
-        ):
-            return "Error: table or column name contains invalid characters."
-
-        # Use double-quoting for identifiers and a parameterized placeholder for
-        # the value to prevent SQL injection through the search term.
-        count_sql = f'SELECT COUNT(*) FROM "{table}" WHERE "{column}" LIKE ?'
-        sample_sql = f'SELECT DISTINCT "{column}" FROM "{table}" WHERE "{column}" LIKE ? LIMIT 3'
-        pattern = f"%{value}%"
-
-        try:
-            import sqlite3
-            with sqlite3.connect(db_path) as con:
-                cur = con.execute(count_sql, (pattern,))
-                row = cur.fetchone()
-                count = row[0] if row else 0
-                if count:
-                    cur2 = con.execute(sample_sql, (pattern,))
-                    samples = [str(r[0]) for r in cur2.fetchall()]
-                    return f"Found {count} match(es). Sample values: {samples}"
-            return f"No rows found in {table}.{column} matching '{value}'."
-        except Exception as exc:
-            return f"Error: {exc}"
 
     # ------------------------------------------------------------------
     # Helpers

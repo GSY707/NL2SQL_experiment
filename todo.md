@@ -72,10 +72,11 @@
     - [x] SelfCorrectionStrategy - 自我纠错策略
 - [x] StrategyFactory - 策略工厂
 - [x] 高级策略
-    - [x] FewShotProStrategy - 向量检索 Few-shot
+    - [x] FewShotProStrategy (`baseline_fewshot_pro`) - LLM 即时生成逻辑链
     - [x] WorkflowStrategy - 工作流策略
-    - [x] AgentStrategy - Agent 策略
-    - [x] VannaStrategy - Vanna 框架集成
+    - [x] AgentStrategy (`agent_heuristic`) - 启发式 Agent 策略
+    - [x] MultiRoleAgentStrategy (`agent_multi_role`) - 多角色 Agent 策略
+    - [x] VannaStrategy (`framework_vanna`) - Vanna 框架集成
 
 ### 5.4 评估器实现
 - [x] BaseEvalAdapter 抽象基类
@@ -140,11 +141,21 @@
 - [ ] 贡献者指南
 
 ### 6.6 高级策略实现
-- [x] Few-shot Pro - 向量检索增强
 - [x] Workflow 策略 - 多步推理
-- [x] Agent 策略 - 工具使用
-- [x] Vanna 集成 - Vanna 框架
-- [ ] 修正Few-shot Pro - 之前开发人员误解了Few-shot Pro，Few-shot Pro应该是由LLM生成案例（默认deepseek），而不是向量检索增强
+- [x] Agent 启发式策略 (`agent_heuristic`) - 工具使用
+- [x] Multi-Role Agent (`agent_multi_role`) - Selector → Decomposer → Refiner 三阶段流水线
+- [x] Vanna 集成 (`framework_vanna`) - Vanna RAG 框架
+- [x] 修正 Few-shot Pro (`baseline_fewshot_pro`) - 改为 LLM 按 gold_sql 即时生成逻辑链，不再使用向量检索
+
+### 6.7 文档与代码对齐 (Doc-Code Alignment)
+- [x] 检查文档与代码策略命名一致性
+  - [x] `fewshot_pro` → `baseline_fewshot_pro`
+  - [x] `agent` → `agent_heuristic`
+  - [x] `vanna` → `framework_vanna`
+- [x] 补充实现 `agent_multi_role` 策略
+- [x] 修正 FewShotPro 实现（LLM 生成逻辑链替代 ChromaDB 向量检索）
+- [x] 更新 README、config.yaml 策略名称
+- [x] 删除 `build_fewshot_pro_index.py`（向量检索索引构建脚本，已废弃）
 
 ## 阶段7：项目总结 (Final Report)
 - [ ] 最终开发报告

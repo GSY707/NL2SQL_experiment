@@ -123,16 +123,12 @@ python -m src.runner \
   --model gpt-4o-mini \
   --n-samples 50
 
-# Few-shot Pro 策略（需要预先构建向量索引）
-python -m src.strategies.build_fewshot_pro_index \
-  --dataset spider --split train --model gpt-4o-mini \
-  --output data/fewshot_pro_chromadb
-
+# Few-shot Pro 策略（LLM 自动生成逻辑链参考案例）
 python -m src.runner \
   --dataset spider \
-  --strategy fewshot_pro \
+  --strategy baseline_fewshot_pro \
   --model gpt-4o-mini \
-  --n-samples 50
+  --n-per-difficulty 50
 
 # Workflow 策略（三阶段推理）
 python -m src.runner \
@@ -141,17 +137,24 @@ python -m src.runner \
   --model gpt-4o-mini \
   --n-samples 50
 
-# Agent 策略（工具使用）
+# Agent 策略（启发式提示词 + 工具使用）
 python -m src.runner \
   --dataset spider \
-  --strategy agent \
+  --strategy agent_heuristic \
+  --model gpt-4o-mini \
+  --n-samples 50
+
+# Multi-Role Agent 策略（Selector → Decomposer → Refiner）
+python -m src.runner \
+  --dataset spider \
+  --strategy agent_multi_role \
   --model gpt-4o-mini \
   --n-samples 50
 
 # Vanna 策略（RAG 框架）
 python -m src.runner \
   --dataset spider \
-  --strategy vanna \
+  --strategy framework_vanna \
   --model gpt-4o-mini \
   --n-samples 50
 ```
@@ -174,7 +177,7 @@ python -m src.runner \
 | 参数 | 说明 | 示例值 |
 |------|------|--------|
 | `--dataset` | 数据集名称 | `spider`, `bird`, `cosql`, `spider2` |
-| `--strategy` | 策略名称 | `baseline_direct`, `baseline_fewshot`, `self_correction`, `fewshot_pro`, `workflow`, `agent`, `vanna` |
+| `--strategy` | 策略名称 | `baseline_direct`, `baseline_fewshot`, `self_correction`, `baseline_fewshot_pro`, `workflow`, `agent_heuristic`, `agent_multi_role`, `framework_vanna` |
 | `--model` | LLM 模型 | `gpt-4o-mini`, `gemini-2.0-flash-lite`, `deepseek-chat` |
 | `--n-samples` | 总样本数 | `100` |
 | `--n-per-difficulty` | 每个难度的样本数 | `20` |

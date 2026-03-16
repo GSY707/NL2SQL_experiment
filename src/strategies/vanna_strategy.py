@@ -63,7 +63,7 @@ class VannaStrategy(BaseStrategyExecutor):
     # ------------------------------------------------------------------
 
     def get_strategy_name(self) -> str:
-        return "vanna"
+        return "framework_vanna"
 
     def _execute_strategy(
         self,

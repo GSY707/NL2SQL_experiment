@@ -248,6 +248,64 @@ class TestPromptBuilder:
         assert "execute_sql" in result
         assert "count" in result
 
+    def test_build_fewshot_pro_case_generation_prompt(self):
+        """Test few-shot pro case generation prompt."""
+        system_prompt, user_prompt = PromptBuilder.build_fewshot_pro_case_generation_prompt(
+            question="How many users are there?",
+            gold_sql="SELECT COUNT(*) FROM users",
+            schema=self.schema_str,
+        )
+        assert "SQL teacher" in system_prompt or "teacher" in system_prompt.lower()
+        assert "How many users are there?" in user_prompt
+        assert "SELECT COUNT(*) FROM users" in user_prompt
+        assert "Step" in user_prompt
+
+    def test_build_fewshot_pro_prompt(self):
+        """Test few-shot pro SQL generation prompt."""
+        logic_chain = "Step 1: Count rows in the target table."
+        system_prompt, user_prompt = PromptBuilder.build_fewshot_pro_prompt(
+            db_id="test_db",
+            schema=self.schema_str,
+            question="How many users are there?",
+            logic_chain=logic_chain,
+        )
+        assert "LOGIC" in system_prompt or "logic" in system_prompt.lower()
+        assert logic_chain in user_prompt
+        assert "How many users are there?" in user_prompt
+        assert "test_db" in user_prompt
+
+    def test_build_multi_role_selector_prompt(self):
+        """Test multi-role Selector prompt."""
+        system_prompt, user_prompt = PromptBuilder.build_multi_role_selector_prompt(
+            db_id="test_db",
+            question="How many users are there?",
+            table_list="- users",
+        )
+        assert "Selected Tables" in system_prompt
+        assert "Selected Columns" in system_prompt
+        assert "How many users are there?" in user_prompt
+
+    def test_build_multi_role_decomposer_prompt(self):
+        """Test multi-role Decomposer prompt."""
+        system_prompt, user_prompt = PromptBuilder.build_multi_role_decomposer_prompt(
+            question="How many users are there?",
+            selected_schema="users(id, name)",
+        )
+        assert "plan" in system_prompt.lower() or "decompose" in system_prompt.lower()
+        assert "How many users are there?" in user_prompt
+
+    def test_build_multi_role_refiner_initial_prompt(self):
+        """Test multi-role Refiner initial prompt."""
+        system_prompt, user_prompt = PromptBuilder.build_multi_role_refiner_initial_prompt(
+            question="How many users are there?",
+            selected_schema="users(id, name)",
+            plan="Step 1: Count rows in users.",
+        )
+        assert "execute_sql" in system_prompt
+        assert "inspect_values" in system_prompt
+        assert "final_answer" in system_prompt
+        assert "Step 1: Count rows in users." in user_prompt
+
 
 class TestFewShotExampleSelector:
     """Test FewShotExampleSelector."""
@@ -435,35 +493,114 @@ class TestStrategyFactory:
         assert "baseline_direct" in strategies
         assert "baseline_fewshot" in strategies
         assert "self_correction" in strategies
-        assert "fewshot_pro" in strategies
+        assert "baseline_fewshot_pro" in strategies
         assert "workflow" in strategies
-        assert "agent" in strategies
-        assert "vanna" in strategies
+        assert "agent_heuristic" in strategies
+        assert "agent_multi_role" in strategies
+        assert "framework_vanna" in strategies
 
     def test_create_workflow_strategy(self):
         from src.strategies.factory import StrategyFactory
         strategy = StrategyFactory.create_strategy("workflow", {})
         assert strategy.get_strategy_name() == "workflow"
 
-    def test_create_agent_strategy(self):
+    def test_create_agent_heuristic_strategy(self):
         from src.strategies.factory import StrategyFactory
-        strategy = StrategyFactory.create_strategy("agent", {})
-        assert strategy.get_strategy_name() == "agent"
+        strategy = StrategyFactory.create_strategy("agent_heuristic", {})
+        assert strategy.get_strategy_name() == "agent_heuristic"
+
+    def test_create_agent_multi_role_strategy(self):
+        from src.strategies.factory import StrategyFactory
+        strategy = StrategyFactory.create_strategy("agent_multi_role", {})
+        assert strategy.get_strategy_name() == "agent_multi_role"
 
     def test_create_fewshot_pro_strategy(self):
         from src.strategies.factory import StrategyFactory
-        strategy = StrategyFactory.create_strategy("fewshot_pro", {})
-        assert strategy.get_strategy_name() == "fewshot_pro"
+        strategy = StrategyFactory.create_strategy("baseline_fewshot_pro", {})
+        assert strategy.get_strategy_name() == "baseline_fewshot_pro"
 
     def test_create_vanna_strategy(self):
         from src.strategies.factory import StrategyFactory
-        strategy = StrategyFactory.create_strategy("vanna", {})
-        assert strategy.get_strategy_name() == "vanna"
+        strategy = StrategyFactory.create_strategy("framework_vanna", {})
+        assert strategy.get_strategy_name() == "framework_vanna"
 
     def test_unknown_strategy_raises(self):
         from src.strategies.factory import StrategyFactory
         with pytest.raises(ValueError):
             StrategyFactory.create_strategy("nonexistent_strategy", {})
+
+
+class TestMultiRoleAgentHelpers:
+    """Test MultiRoleAgentStrategy helper methods."""
+
+    def setup_method(self):
+        from src.strategies.agent_multi_role import MultiRoleAgentStrategy
+        self.agent = MultiRoleAgentStrategy(config={})
+
+    def test_parse_plain_json(self):
+        """Parse a clean JSON tool call."""
+        response = '{"tool": "execute_sql", "arguments": {"query": "SELECT 1"}}'
+        result = self.agent._parse_tool_call(response)
+        assert result is not None
+        assert result["tool"] == "execute_sql"
+
+    def test_parse_final_answer(self):
+        """Parse a final_answer tool call."""
+        response = '{"tool": "final_answer", "arguments": {"sql": "SELECT COUNT(*) FROM t"}}'
+        result = self.agent._parse_tool_call(response)
+        assert result is not None
+        assert result["tool"] == "final_answer"
+        assert result["arguments"]["sql"] == "SELECT COUNT(*) FROM t"
+
+    def test_parse_no_json_returns_none(self):
+        """Return None when no JSON tool call is found."""
+        response = "Just plain text without tool call."
+        result = self.agent._parse_tool_call(response)
+        assert result is None
+
+    def test_parse_selector_output_valid(self):
+        """Selector output with tables and columns extracts a reduced schema."""
+        response = (
+            "Selected Tables: [users, orders]\n"
+            "Selected Columns: [users.id, orders.amount]\n"
+            "Reasoning: needed for join."
+        )
+        result = self.agent._parse_selector_output(response, "FULL SCHEMA")
+        assert "users" in result
+        assert "orders" in result
+        assert "FULL SCHEMA" in result
+
+    def test_parse_selector_output_fallback(self):
+        """Selector output without tables falls back to full schema."""
+        result = self.agent._parse_selector_output(
+            "I cannot determine the tables.", "FULL SCHEMA"
+        )
+        assert result == "FULL SCHEMA"
+
+    def test_build_table_list(self):
+        """Table list contains all table names."""
+        from src.data_loader.models import ColumnInfo, TableInfo, SchemaInfo, Sample
+
+        schema = SchemaInfo(
+            db_id="test_db",
+            tables=[
+                TableInfo("users", [ColumnInfo("id", "number", True)]),
+                TableInfo("orders", [ColumnInfo("amount", "number", False)]),
+            ],
+            foreign_keys=[],
+        )
+        sample = Sample(
+            dataset="spider",
+            sample_id="s001",
+            db_id="test_db",
+            question="q",
+            gold_sql="SELECT 1",
+            schema=schema,
+            db_path=":memory:",
+        )
+        table_list = self.agent._build_table_list(sample)
+        assert "users" in table_list
+        assert "orders" in table_list
 
 
 if __name__ == "__main__":

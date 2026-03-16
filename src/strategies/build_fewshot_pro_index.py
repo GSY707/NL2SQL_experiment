@@ -1,18 +1,14 @@
 """
-Few-Shot Pro Index Builder
+[DEPRECATED] Few-Shot Pro Index Builder
 
-Pre-processes training samples and builds a ChromaDB vector index.
-Each training sample is stored with:
-  - document: the natural language question (used for similarity search)
-  - metadata: logic_chain, gold_sql, db_id, dataset
+This script was used to pre-build a ChromaDB vector index for the old
+FewShotPro implementation that relied on vector retrieval.
 
-Usage:
-    python -m src.strategies.build_fewshot_pro_index \\
-        --dataset spider \\
-        --split train \\
-        --model gpt-4o-mini \\
-        --output data/fewshot_pro_chromadb \\
-        [--max-samples 500]
+The FewShotPro strategy (`baseline_fewshot_pro`) has been rewritten to
+generate an abstract logic chain on-the-fly using the current sample's
+gold_sql via LLM.  A pre-built index is no longer required or used.
+
+This script is kept for historical reference only.
 """
 
 import argparse
