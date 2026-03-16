@@ -94,6 +94,37 @@ python -m src.runner \
   --difficulties easy medium
 ```
 
+#### 1.1 Vertex 真批处理（成本优先，异步）
+
+`src.scripts.run_batch_test --batch` 只是提高并发，不是云端 Batch API。
+
+如果你要使用 Vertex 的真批处理（GCS 输入/输出，异步任务），请使用新脚本：
+
+```bash
+# 第一步：仅生成本地批处理请求 JSONL
+python -m src.scripts.run_vertex_batch_submit \
+  --dataset spider \
+  --strategy baseline_direct \
+  --model gemini-3.1-flash-lite-preview \
+  --samples 100
+
+# 第二步：上传 + 提交 + 轮询
+python -m src.scripts.run_vertex_batch_submit \
+  --dataset spider \
+  --strategy baseline_direct \
+  --model gemini-3.1-flash-lite-preview \
+  --samples 100 \
+  --input-uri gs://your-bucket/nl2sql/requests/ \
+  --output-uri-prefix gs://your-bucket/nl2sql/outputs/ \
+  --project-id your-project-id \
+  --location us-central1 \
+  --upload --submit --wait
+```
+
+说明：
+- 当前真批处理脚本支持 `baseline_direct` 和 `baseline_fewshot`。
+- 请求文件和 manifest 会写入 `log/batch_requests/`。
+
 #### 2. 使用采样
 
 ```bash

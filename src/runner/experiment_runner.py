@@ -110,6 +110,8 @@ class ExperimentRunner:
             total=len(samples),
             experiment_id=f"{exp_config.dataset}_{exp_config.strategy}_{exp_config.model}"
         )
+        run_total_input_tokens = 0
+        run_total_output_tokens = 0
         
         for sample in samples:
             # Skip if already completed
@@ -123,6 +125,8 @@ class ExperimentRunner:
 
             # Execute strategy on sample
             result = strategy.execute(sample, llm_client, self.config)
+            run_total_input_tokens += result.metrics.total_input_tokens
+            run_total_output_tokens += result.metrics.total_output_tokens
 
             # Capture per-sample conversation log for debugging.
             conversation_log = []
@@ -163,6 +167,8 @@ class ExperimentRunner:
         
         # Get summary
         summary = tracker.get_summary()
+        summary["run_total_input_tokens"] = run_total_input_tokens
+        summary["run_total_output_tokens"] = run_total_output_tokens
         logger.info(f"Experiment complete: {summary['completed']}/{summary['total']} samples")
         
         # Auto-evaluate if requested

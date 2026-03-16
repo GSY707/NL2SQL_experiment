@@ -25,6 +25,7 @@ class ProgressTracker:
         self.experiment_id = experiment_id
         self.completed = 0
         self.failed = 0
+        self.skipped = 0
         self.start_time = time.time()
     
     def update(self, sample_id: str, status: str):
@@ -39,16 +40,19 @@ class ProgressTracker:
             self.completed += 1
         elif status in ["error", "timeout", "max_retries"]:
             self.failed += 1
+        elif status == "skipped":
+            self.skipped += 1
         
         # Calculate stats
         elapsed = time.time() - self.start_time
         rate = self.completed / elapsed if elapsed > 0 else 0
-        remaining = (self.total - self.completed - self.failed) / rate if rate > 0 else 0
+        remaining_count = self.total - self.completed - self.failed - self.skipped
+        remaining = remaining_count / rate if rate > 0 else 0
         
         # Print progress
         print(
-            f"  [{self.completed + self.failed}/{self.total}] "
-            f"Success: {self.completed}, Failed: {self.failed} "
+            f"  [{self.completed + self.failed + self.skipped}/{self.total}] "
+            f"Success: {self.completed}, Failed: {self.failed}, Skipped: {self.skipped} "
             f"| {rate:.2f} samples/s "
             f"| ETA: {remaining/60:.1f} min",
             end="\r"
@@ -61,7 +65,8 @@ class ProgressTracker:
             "total": self.total,
             "completed": self.completed,
             "failed": self.failed,
-            "remaining": self.total - self.completed - self.failed,
+            "skipped": self.skipped,
+            "remaining": self.total - self.completed - self.failed - self.skipped,
             "elapsed_time_ms": int(elapsed * 1000),
             "avg_time_per_sample_ms": int(elapsed / self.completed * 1000) if self.completed > 0 else 0
         }

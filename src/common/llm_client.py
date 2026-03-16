@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 # Errors matching these patterns permanently disable the provider for this session.
 _PERMANENT_ERROR_PATTERNS = [
     "model not found",
+    "was not found or your project does not have access to it",
+    "publisher model",
     "no such model",
     "model_not_found",
     "does not exist",
@@ -88,8 +90,13 @@ class UnifiedLLMClient:
     """
 
     # Class-level API availability state (shared across all instances).
-    _permanently_disabled: ClassVar[set[str]] = set()
-    _temporarily_disabled: ClassVar[dict[str, float]] = {}  # provider -> expiry timestamp
+    # Permanent failures are model-scoped to avoid disabling an entire provider
+    # because one model is unavailable.
+    _permanently_disabled_models: ClassVar[set[str]] = set()
+    # Resource exhaustion is usually provider/quota scoped.
+    _temporarily_disabled_providers: ClassVar[dict[str, float]] = {}
+    # Other transient API errors are model scoped.
+    _temporarily_disabled_models: ClassVar[dict[str, float]] = {}
 
     def __init__(self, model_name="gpt-4o-mini", config=None):
         self.model_name = model_name
@@ -180,46 +187,58 @@ class UnifiedLLMClient:
         return "vectorengine"
 
     @classmethod
-    def _check_provider_available(cls, provider: str) -> None:
-        """Raise RuntimeError if the provider is currently disabled."""
-        if provider in cls._permanently_disabled:
+    def _check_provider_available(cls, provider: str, model_name: str) -> None:
+        """Raise RuntimeError if the provider/model is currently disabled."""
+        if model_name in cls._permanently_disabled_models:
             raise RuntimeError(
-                f"Provider '{provider}' is permanently disabled due to a previous fatal error "
+                f"Model '{model_name}' is permanently disabled due to a previous fatal error "
                 f"(model not found / quota exceeded)."
             )
-        if provider in cls._temporarily_disabled:
-            expiry = cls._temporarily_disabled[provider]
+
+        if provider in cls._temporarily_disabled_providers:
+            expiry = cls._temporarily_disabled_providers[provider]
             remaining = expiry - time.monotonic()
             if remaining > 0:
                 raise RuntimeError(
                     f"Provider '{provider}' is temporarily disabled for "
                     f"{int(remaining) + 1}s due to a recent API error."
                 )
-            # Cooldown has expired — re-enable.
-            del cls._temporarily_disabled[provider]
+            # Cooldown has expired.
+            del cls._temporarily_disabled_providers[provider]
+
+        if model_name in cls._temporarily_disabled_models:
+            expiry = cls._temporarily_disabled_models[model_name]
+            remaining = expiry - time.monotonic()
+            if remaining > 0:
+                raise RuntimeError(
+                    f"Model '{model_name}' is temporarily disabled for "
+                    f"{int(remaining) + 1}s due to a recent API error."
+                )
+            # Cooldown has expired.
+            del cls._temporarily_disabled_models[model_name]
 
     @classmethod
-    def _handle_api_error(cls, provider: str, error: Exception) -> None:
+    def _handle_api_error(cls, provider: str, model_name: str, error: Exception) -> None:
         """Classify an API error and update the provider's availability state."""
         error_str = str(error).lower()
 
         if any(pat in error_str for pat in _PERMANENT_ERROR_PATTERNS):
             logger.error(
-                f"Permanently disabling provider '{provider}' due to fatal error: {error}"
+                f"Permanently disabling model '{model_name}' due to fatal error: {error}"
             )
-            cls._permanently_disabled.add(provider)
+            cls._permanently_disabled_models.add(model_name)
         elif any(pat in error_str for pat in _RESOURCE_EXHAUSTED_PATTERNS):
             logger.warning(
                 f"Temporarily disabling provider '{provider}' for "
                 f"{_TEMP_DISABLE_SECONDS}s (resource exhausted): {error}"
             )
-            cls._temporarily_disabled[provider] = time.monotonic() + _TEMP_DISABLE_SECONDS
+            cls._temporarily_disabled_providers[provider] = time.monotonic() + _TEMP_DISABLE_SECONDS
         else:
             logger.warning(
-                f"Temporarily disabling provider '{provider}' for "
+                f"Temporarily disabling model '{model_name}' for "
                 f"{_TEMP_DISABLE_SECONDS}s (API error): {error}"
             )
-            cls._temporarily_disabled[provider] = time.monotonic() + _TEMP_DISABLE_SECONDS
+            cls._temporarily_disabled_models[model_name] = time.monotonic() + _TEMP_DISABLE_SECONDS
 
     # ------------------------------------------------------------------
     # Public API
@@ -286,7 +305,7 @@ class UnifiedLLMClient:
     def _call_internal(self, messages, temperature=0.7, tools=None) -> LLMResponse:
         """Route to the appropriate provider, check availability, and track usage."""
         provider = self._get_provider()
-        self._check_provider_available(provider)
+        self._check_provider_available(provider, self.model_name)
 
         model_lower = self.model_name.lower()
         try:
@@ -299,7 +318,7 @@ class UnifiedLLMClient:
             else:
                 result = self._call_vectorengine(messages, temperature, tools)
         except Exception as exc:
-            self._handle_api_error(provider, exc)
+            self._handle_api_error(provider, self.model_name, exc)
             raise
 
         self.last_usage = result.usage

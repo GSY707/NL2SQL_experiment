@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 #   Gemini        | gemini-2.0-flash-lite           | Vertex AI
 #   Gemini        | gemini-2.0-flash                | Vertex AI
 #   Gemini        | gemini-2.5-flash-lite           | Vertex AI
-#   Gemini        | gemini-3.1-flash-lite           | Vertex AI
+#   Gemini        | gemini-3.1-flash-lite-preview   | Vertex AI
 #   LongCat       | LongCat-Flash-Lite              |
 #   LongCat       | LongCat-Flash-Chat              |
 #   LongCat       | LongCat-Flash-Thinking          | Reasoning mode
@@ -62,7 +62,7 @@ logger = logging.getLogger(__name__)
 #   baseline_direct  | Zero-shot direct generation
 #   baseline_fewshot | Fixed few-shot examples
 #   self_correction  | Iterative self-correction with exec feedback
-#   fewshot_pro      | Vector-retrieval similar examples (ChromaDB)
+#   fewshot_pro      | 
 #   workflow         | Three-phase reasoning (analyze→generate→verify)
 #   agent            | Tool-using agent (execute_sql, inspect_values)
 #   vanna            | Vanna RAG framework integration
@@ -75,8 +75,20 @@ STRATEGIES = ["baseline_direct"]
 SEED = 42
 
 # Per-provider concurrency limits
-PROVIDER_MAX_CONCURRENCY = 3       # Normal mode
-BATCH_PROVIDER_MAX_CONCURRENCY = 10  # Batch API mode
+# Tested 2026-03-16 with test/test_rate_limits.py.
+# Gemini hits 429 RESOURCE_EXHAUSTED at concurrency ~8; others are fine up to 15.
+# Values below are *per provider*, applied independently so that multiple
+# providers can run in parallel without interfering with each other.
+# When multiple batch tests run simultaneously, the limits still apply per-process;
+# halve the values if you routinely launch 2+ processes against the same API keys.
+PROVIDER_CONCURRENCY = {
+    "deepseek":     10,
+    "longcat":      10,
+    "vectorengine": 10,
+    "gemini":        3,   # Vertex AI free-tier rate limit is strict
+}
+# Batch mode multiplier (capped by provider ceiling to avoid 429s)
+BATCH_CONCURRENCY_MULTIPLIER = 1.5
 
 
 def get_provider(model_name: str) -> str:
@@ -130,18 +142,35 @@ def run_single_experiment(
         summary = runner.run(exp_config)
         elapsed = time.time() - start
 
+        total = summary.get("total", 0)
+        completed = summary.get("completed", 0)
+        failed = summary.get("failed", 0)
+        skipped = summary.get("skipped", 0)
+
+        if completed > 0 and failed == 0:
+            run_status = "completed"
+        elif completed > 0 and failed > 0:
+            run_status = "partial"
+        elif failed > 0 and completed == 0:
+            run_status = "failed"
+        elif skipped == total and total > 0:
+            run_status = "skipped"
+        else:
+            run_status = "completed"
+
         result = {
             "dataset": dataset,
             "model": model,
             "strategy": strategy,
-            "status": "completed",
-            "total": summary.get("total", 0),
-            "completed": summary.get("completed", 0),
-            "failed": summary.get("failed", 0),
+            "status": run_status,
+            "total": total,
+            "completed": completed,
+            "failed": failed,
+            "skipped": skipped,
             "elapsed_seconds": round(elapsed, 1),
             "log_path": summary.get("log_path", ""),
-            "total_input_tokens": 0,
-            "total_output_tokens": 0,
+            "total_input_tokens": summary.get("run_total_input_tokens", 0),
+            "total_output_tokens": summary.get("run_total_output_tokens", 0),
         }
 
         if "evaluation" in summary:
@@ -157,8 +186,14 @@ def run_single_experiment(
             result["execution_accuracy"] = None
             result["evaluation_error"] = summary.get("evaluation_error", "Unknown")
 
-        # Aggregate token usage from the experiment log
-        if result.get("log_path") and os.path.exists(result["log_path"]):
+        # Backward-compatible fallback for older runner outputs.
+        if (
+            result["total_input_tokens"] == 0
+            and result["total_output_tokens"] == 0
+            and result.get("completed", 0) > 0
+            and result.get("log_path")
+            and os.path.exists(result["log_path"])
+        ):
             total_in, total_out = _aggregate_tokens_from_log(result["log_path"])
             result["total_input_tokens"] = total_in
             result["total_output_tokens"] = total_out
@@ -213,6 +248,13 @@ def generate_report(results: list[dict], output_path: str, strategies: list[str]
     """Generate a markdown accuracy report with token statistics."""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+    status_label = {
+        "completed": "✅ completed",
+        "partial": "⚠️ partial",
+        "failed": "❌ failed",
+        "skipped": "⏭️ skipped(resume)",
+    }
+
     lines = [
         f"# NL2SQL 端到端测试报告",
         f"",
@@ -222,26 +264,27 @@ def generate_report(results: list[dict], output_path: str, strategies: list[str]
         f"",
         f"## 总览",
         f"",
-        f"| 数据集 | 策略 | 模型 | 样本数 | 完成数 | 执行准确率 | 精确匹配率 | Input Tokens | Output Tokens | 用时(s) | 状态 |",
-        f"|--------|------|------|--------|--------|-----------|-----------|-------------|--------------|---------|------|",
+        f"| 数据集 | 策略 | 模型 | 样本数 | 完成数 | 失败数 | 跳过数 | 执行准确率 | 精确匹配率 | Input Tokens | Output Tokens | 用时(s) | 状态 |",
+        f"|--------|------|------|--------|--------|--------|--------|-----------|-----------|-------------|--------------|---------|------|",
     ]
 
     for r in sorted(results, key=lambda x: (x["dataset"], x["strategy"], x["model"])):
-        if r["status"] == "completed":
+        if r["status"] != "error":
             exec_acc = f"{r['execution_accuracy']:.2%}" if r.get("execution_accuracy") is not None else "N/A"
             em_acc = f"{r['exact_match_accuracy']:.2%}" if r.get("exact_match_accuracy") is not None else "—"
             in_tok = f"{r.get('total_input_tokens', 0):,}"
             out_tok = f"{r.get('total_output_tokens', 0):,}"
+            state_text = status_label.get(r["status"], r["status"])
             lines.append(
                 f"| {r['dataset']} | {r['strategy']} | {r['model']} "
-                f"| {r.get('total', '?')} | {r.get('completed', '?')} "
+                f"| {r.get('total', '?')} | {r.get('completed', '?')} | {r.get('failed', '?')} | {r.get('skipped', 0)} "
                 f"| {exec_acc} | {em_acc} | {in_tok} | {out_tok} "
-                f"| {r['elapsed_seconds']} | ✅ |"
+                f"| {r['elapsed_seconds']} | {state_text} |"
             )
         else:
             lines.append(
                 f"| {r['dataset']} | {r['strategy']} | {r['model']} "
-                f"| — | — | — | — | — | — "
+                f"| — | — | — | — | — | — | — | — "
                 f"| {r.get('elapsed_seconds', '?')} | ❌ {r.get('error', 'unknown')[:30]} |"
             )
 
@@ -249,7 +292,7 @@ def generate_report(results: list[dict], output_path: str, strategies: list[str]
     lines.extend(["", "## 按数据集汇总", ""])
 
     for dataset in datasets:
-        dataset_results = [r for r in results if r["dataset"] == dataset and r["status"] == "completed"]
+        dataset_results = [r for r in results if r["dataset"] == dataset and r["status"] != "error"]
         if not dataset_results:
             continue
 
@@ -286,7 +329,7 @@ def generate_report(results: list[dict], output_path: str, strategies: list[str]
     lines.append("| 数据集 | 策略 | 模型 | Input Tokens | Output Tokens | Total Tokens |")
     lines.append("|--------|------|------|-------------|--------------|-------------|")
     for r in sorted(results, key=lambda x: (x.get("dataset", ""), x.get("strategy", ""), x.get("model", ""))):
-        if r["status"] == "completed":
+        if r["status"] != "error":
             in_tok = r.get("total_input_tokens", 0)
             out_tok = r.get("total_output_tokens", 0)
             total = in_tok + out_tok
@@ -331,16 +374,26 @@ def main():
     parser.add_argument("--max-workers", type=int, default=None,
                         help="Max total parallel workers (default: auto)")
     parser.add_argument("--batch", action="store_true",
-                        help="Batch mode: increase per-provider concurrency for bulk testing")
+                        help="High-concurrency mode for bulk testing (not Vertex/GCP batch prediction)")
     args = parser.parse_args()
 
     datasets = args.datasets
     models = args.models
     strategies = args.strategies
 
-    # Determine concurrency
-    per_provider = BATCH_PROVIDER_MAX_CONCURRENCY if args.batch else PROVIDER_MAX_CONCURRENCY
-    max_workers = args.max_workers or max(len(models) * len(strategies), per_provider * 2)
+    # Determine per-provider concurrency
+    if args.batch:
+        provider_limits = {
+            p: min(int(v * BATCH_CONCURRENCY_MULTIPLIER), 15)
+            for p, v in PROVIDER_CONCURRENCY.items()
+        }
+    else:
+        provider_limits = dict(PROVIDER_CONCURRENCY)
+
+    max_workers = args.max_workers or max(
+        len(models) * len(strategies),
+        sum(provider_limits.get(get_provider(m), 3) for m in models),
+    )
 
     total_experiments = len(datasets) * len(models) * len(strategies)
     print(f"\n=== NL2SQL Batch E2E Test ===")
@@ -349,9 +402,11 @@ def main():
     print(f"Strategies: {strategies}")
     print(f"Samples per difficulty: {args.samples}")
     print(f"Total experiments: {total_experiments}")
-    print(f"Per-provider concurrency: {per_provider}")
+    print(f"Per-provider concurrency: {provider_limits}")
     print(f"Max workers: {max_workers}")
     print(f"Batch mode: {'ON' if args.batch else 'OFF'}")
+    if args.batch:
+        print("Note: --batch only increases parallelism. Use src.scripts.run_vertex_batch_submit for true Vertex batch jobs.")
     print()
 
     if args.dry_run:
@@ -366,9 +421,9 @@ def main():
     # Initialize runner
     runner = ExperimentRunner("config.yaml", "path.yaml")
 
-    # Create per-provider semaphores
+    # Create per-provider semaphores (each provider gets its own limit)
     providers = set(get_provider(m) for m in models)
-    provider_semaphores = {p: threading.Semaphore(per_provider) for p in providers}
+    provider_semaphores = {p: threading.Semaphore(provider_limits.get(p, 3)) for p in providers}
 
     # Build experiment list
     experiments = []
