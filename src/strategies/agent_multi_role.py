@@ -24,7 +24,7 @@ import logging
 import re
 from typing import Any
 
-from ..data_loader.models import Sample
+from ..data_loader.models import Sample, SchemaInfo
 from .base import BaseStrategyExecutor
 from .models import StrategyMetrics
 from .prompt_builder import PromptBuilder
@@ -119,8 +119,8 @@ class MultiRoleAgentStrategy(BaseStrategyExecutor):
         )
         response = self._call_llm(llm_client, system_prompt, user_prompt, metrics)
 
-        # Parse "Selected Tables" and "Selected Columns" from response
-        selected_schema = self._parse_selector_output(response, schema_text)
+        # Parse "Selected Tables" from response and filter schema
+        selected_schema = self._parse_selector_output(response, sample)
         return selected_schema, response
 
     def _run_decomposer(
@@ -268,44 +268,69 @@ class MultiRoleAgentStrategy(BaseStrategyExecutor):
     # ------------------------------------------------------------------
 
     def _build_table_list(self, sample: Sample) -> str:
-        """Produce a concise table-name listing from the sample schema."""
-        table_names = [t.table_name for t in sample.schema.tables]
-        return "\n".join(f"- {name}" for name in table_names)
+        """Produce a compact table+column listing from the sample schema."""
+        lines = []
+        for t in sample.schema.tables:
+            pk_cols = {c.column_name for c in t.columns if c.is_primary_key}
+            col_parts = []
+            for c in t.columns:
+                name = c.column_name
+                if c.is_primary_key:
+                    name += "*"
+                col_parts.append(name)
+            lines.append(f"- {t.table_name} ({', '.join(col_parts)})")
+        if sample.schema.foreign_keys:
+            fk_parts = [
+                f"{fk[0]}.{fk[1]}→{fk[2]}.{fk[3]}"
+                for fk in sample.schema.foreign_keys
+            ]
+            lines.append(f"FK: {'; '.join(fk_parts)}")
+        return "\n".join(lines)
 
-    def _parse_selector_output(self, response: str, full_schema: str) -> str:
+    def _parse_selector_output(self, response: str, sample: Sample) -> str:
         """
         Parse the Selector's output to build a reduced schema description.
 
-        Looks for 'Selected Tables:' and 'Selected Columns:' lines.
-        Falls back to the full schema if parsing fails.
+        Looks for 'Selected Tables:' lines and filters the schema to only
+        include those tables.  Falls back to the full schema if parsing fails.
         """
         tables_match = re.search(
             r"Selected Tables:\s*\[([^\]]*)\]", response, re.IGNORECASE
         )
-        columns_match = re.search(
-            r"Selected Columns:\s*\[([^\]]*)\]", response, re.IGNORECASE
+
+        if not tables_match:
+            return self._serialize_schema(sample, sample.question)
+
+        selected_names = {
+            t.strip().strip("'\"").lower()
+            for t in tables_match.group(1).split(",")
+            if t.strip()
+        }
+
+        if not selected_names:
+            return self._serialize_schema(sample, sample.question)
+
+        # Filter tables to only selected ones
+        filtered_tables = [
+            t for t in sample.schema.tables
+            if t.table_name.lower() in selected_names
+        ]
+
+        if not filtered_tables:
+            return self._serialize_schema(sample, sample.question)
+
+        # Filter foreign keys to only those between selected tables
+        filtered_fks = [
+            fk for fk in sample.schema.foreign_keys
+            if fk[0].lower() in selected_names and fk[2].lower() in selected_names
+        ]
+
+        filtered_schema = SchemaInfo(
+            db_id=sample.schema.db_id,
+            tables=filtered_tables,
+            foreign_keys=filtered_fks,
         )
-
-        if not tables_match and not columns_match:
-            return full_schema
-
-        tables_str = tables_match.group(1) if tables_match else ""
-        columns_str = columns_match.group(1) if columns_match else ""
-
-        selected_tables = [t.strip() for t in tables_str.split(",") if t.strip()]
-        selected_columns = [c.strip() for c in columns_str.split(",") if c.strip()]
-
-        if not selected_tables:
-            return full_schema
-
-        lines = [f"Selected Tables: {selected_tables}"]
-        if selected_columns:
-            lines.append(f"Selected Columns: {selected_columns}")
-        lines.append("")
-        lines.append("[Full schema for reference]")
-        lines.append(full_schema)
-
-        return "\n".join(lines)
+        return self.schema_serializer.serialize(filtered_schema)
 
     def _call_llm_messages(
         self,

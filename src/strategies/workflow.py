@@ -115,11 +115,6 @@ class WorkflowStrategy(BaseStrategyExecutor):
         if columns_match:
             lines.append(f"Columns: {columns_match.group(1).strip()}")
 
-        # Append the full schema as context so the generator has DDL details
-        lines.append("")
-        lines.append("Full Schema (for reference):")
-        lines.append(full_schema)
-
         return "\n".join(lines)
 
     def _extract_reviewed_sql(self, phase3_response: str, fallback_sql: str) -> str | None:

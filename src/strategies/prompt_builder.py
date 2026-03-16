@@ -33,17 +33,12 @@ class PromptBuilder:
             Tuple of (system_prompt, user_prompt)
         """
         if system_prompt is None:
-            system_prompt = """You are a SQL expert. Given a database schema and a natural language question, generate a correct SQLite query that answers the question.
+            system_prompt = """You are a SQL expert. Generate a correct SQLite query for the given question and schema.
 
 Rules:
-1. Output ONLY the SQL query, without any explanation or markdown formatting
-2. Use standard SQLite syntax
-3. Column and table names are case-sensitive
-4. Pay attention to foreign key relationships
-5. Use appropriate JOIN clauses when querying multiple tables
-6. Return an empty result if the question cannot be answered with the given schema
-
-Output format: Plain SQL query on a single line or multiple lines."""
+1. Output ONLY the SQL query, no explanation or markdown
+2. Use standard SQLite syntax; names are case-sensitive
+3. Use JOINs with foreign keys when querying multiple tables"""
         
         user_prompt = f"""Database: {db_id}
 
@@ -78,13 +73,11 @@ Generate the SQL query:"""
             Tuple of (system_prompt, user_prompt)
         """
         if system_prompt is None:
-            system_prompt = """You are a SQL expert. I will provide you with some examples of natural language questions and their corresponding SQL queries. Learn from these examples and generate a correct SQL query for the new question.
+            system_prompt = """You are a SQL expert. Study the examples below, then generate a correct SQLite query for the new question.
 
 Rules:
-1. Study the examples carefully to understand the SQL patterns
-2. Output ONLY the SQL query for the new question
-3. Do not include explanations or markdown formatting
-4. Follow the same query structure as the examples when applicable"""
+1. Output ONLY the SQL query, no explanation or markdown
+2. Follow similar patterns as the examples when applicable"""
         
         # Build few-shot examples text
         examples_text = ""
@@ -114,19 +107,19 @@ SQL Query:"""
     def build_fewshot_pro_case_generation_prompt(
         question: str,
         gold_sql: str,
-        schema: str,
+        schema: str | None = None,
     ) -> tuple[str, str]:
         """
         Build prompt for Few-shot Pro case generation step.
 
-        Given the current sample's question, gold_sql and schema, ask the LLM
+        Given the current sample's question and gold_sql, ask the LLM
         to produce an abstract logic chain that can be used as a reference hint
         without directly revealing the answer.
 
         Args:
             question: Natural language question
             gold_sql: The correct SQL query for this question
-            schema: Serialized schema
+            schema: (Unused, kept for backward compatibility)
 
         Returns:
             Tuple of (system_prompt, user_prompt)
@@ -139,7 +132,6 @@ SQL Query:"""
 
         user_prompt = f"""Question: {question}
 Correct SQL: {gold_sql}
-Schema: {schema}
 
 Your task:
 1. Analyze the logic behind this SQL query
@@ -186,7 +178,9 @@ Do NOT reveal the exact table names, column names, or SQL syntax from the correc
                 "reference case. Use this case to guide your thinking, but adapt "
                 "it to the new question and schema.\n\n"
                 "Important: The reference case uses DIFFERENT database and parameters. "
-                "Do NOT copy it directly. Extract the LOGIC and APPROACH only."
+                "Do NOT copy it directly. Extract the LOGIC and APPROACH only.\n\n"
+                "Output your reasoning steps followed by ONLY the SQL query. "
+                "Do NOT include any explanation after the SQL."
             )
 
         user_prompt = f"""Reference Case (for logical guidance only):
@@ -229,13 +223,7 @@ Generate the SQL query:"""
             Tuple of (system_prompt, user_prompt)
         """
         if system_prompt is None:
-            system_prompt = """You are a SQL expert. Your previous SQL query had an error. Analyze the error and generate a corrected version.
-
-Rules:
-1. Carefully read the error message
-2. Identify the issue in the previous SQL
-3. Generate a corrected SQL query
-4. Output ONLY the corrected SQL query"""
+            system_prompt = """You are a SQL expert. Your previous query had an error. Analyze the error and output ONLY the corrected SQL query."""
         
         user_prompt = f"""Database: {db_id}
 
@@ -270,12 +258,11 @@ Generate the corrected SQL query:"""
         Returns:
             Tuple of (system_prompt, user_prompt)
         """
-        system_prompt = """You are a database analyst. Your task is to identify which tables and columns are relevant to answer the given question.
+        system_prompt = """Identify which tables and columns are needed to answer the question.
 
 Output format (follow exactly):
 Relevant Tables: [table1, table2, ...]
-Relevant Columns: [table1.col1, table1.col2, table2.col1, ...]
-Reasoning: [Brief explanation]"""
+Relevant Columns: [table1.col1, table1.col2, table2.col1, ...]"""
 
         user_prompt = f"""Database: {db_id}
 
@@ -300,11 +287,7 @@ Identify the relevant tables and columns:"""
         Returns:
             Tuple of (system_prompt, user_prompt)
         """
-        system_prompt = """You are a SQL query generator. Based on the selected schema, generate a SQL query to answer the question.
-
-Rules:
-- Use ONLY the provided tables and columns
-- Output ONLY the SQL query without explanation"""
+        system_prompt = """Generate a SQLite query to answer the question using the provided schema. Output ONLY the SQL, no explanation."""
 
         user_prompt = f"""Question: {question}
 
@@ -327,12 +310,11 @@ Generate the SQL query:"""
         Returns:
             Tuple of (system_prompt, user_prompt)
         """
-        system_prompt = """You are a SQL reviewer. Check if the generated SQL query correctly answers the question. If there are errors, provide a corrected version.
+        system_prompt = """Review whether the SQL query correctly answers the question.
 
 Output format (follow exactly):
 Status: [CORRECT / INCORRECT]
-Corrected SQL: [If incorrect, provide the corrected query; otherwise repeat the original SQL]
-Reasoning: [Brief explanation]"""
+Corrected SQL: [If incorrect, provide the corrected query; if correct, repeat the original]"""
 
         user_prompt = f"""Question: {question}
 
@@ -400,10 +382,7 @@ Generate the correct SQL query. Use tools as needed."""
         Returns:
             Tool result message string
         """
-        return f"""Tool: {tool_name}
-Result: {tool_result}
-
-Continue reasoning and use another tool or provide the final_answer."""
+        return f"Tool: {tool_name}\nResult: {tool_result}\n\nNext: JSON tool call or final_answer."
 
     # ------------------------------------------------------------------
     # Multi-role agent strategy prompts
@@ -424,22 +403,15 @@ Continue reasoning and use another tool or provide the final_answer."""
         Returns:
             Tuple of (system_prompt, user_prompt)
         """
-        system_prompt = """You are a senior DBA. Your role is to identify which tables and columns are needed to answer the question.
+        system_prompt = (
+            "Identify tables and columns needed to answer the question. "
+            "Do NOT write SQL.\n\n"
+            "Output format:\n"
+            "Selected Tables: [table1, table2, ...]\n"
+            "Selected Columns: [table1.col1, table2.col2, ...]"
+        )
 
-Do NOT generate SQL. Only identify the relevant schema elements.
-
-Output format (follow exactly):
-Selected Tables: [table1, table2, ...]
-Selected Columns: [table1.col1, table2.col2, ...]"""
-
-        user_prompt = f"""Database: {db_id}
-
-Question: {question}
-
-Database Tables:
-{table_list}
-
-Identify the relevant tables and columns:"""
+        user_prompt = f"Database: {db_id}\nQuestion: {question}\n\nSchema:\n{table_list}\n\nSelect relevant tables and columns:"
 
         return system_prompt, user_prompt
 
@@ -457,22 +429,16 @@ Identify the relevant tables and columns:"""
         Returns:
             Tuple of (system_prompt, user_prompt)
         """
-        system_prompt = """You are a SQL planning expert. Based on the selected schema, decompose the question into a step-by-step SQL construction plan.
+        system_prompt = (
+            "Decompose the question into a brief step-by-step SQL construction plan. "
+            "Do NOT write SQL. Be concise (1 line per step).\n\n"
+            "Format:\n"
+            "Step 1: ...\n"
+            "Step 2: ...\n"
+            "..."
+        )
 
-Do NOT write the actual SQL yet. Focus on the LOGIC.
-
-Output format (Intermediate Representation):
-Step 1: [High-level operation, e.g., "Join table A and B on foreign key"]
-Step 2: [e.g., "Filter rows where column X = value Y"]
-Step 3: [e.g., "Aggregate by column Z and count"]
-..."""
-
-        user_prompt = f"""Question: {question}
-
-Selected Schema:
-{selected_schema}
-
-Decompose the question into a step-by-step plan:"""
+        user_prompt = f"Question: {question}\n\nSchema:\n{selected_schema}\n\nPlan:"
 
         return system_prompt, user_prompt
 
@@ -491,34 +457,15 @@ Decompose the question into a step-by-step plan:"""
         Returns:
             Tuple of (system_prompt, user_prompt)
         """
-        system_prompt = """You are a SQL code generator. Based on the plan from the Decomposer, write the actual SQL query and verify it.
+        system_prompt = """Write SQL based on the plan and verify it using tools. Respond ONLY with a JSON object, no explanation.
 
-Available Tools:
-1. inspect_values(table, column, value): Check if a value exists before using it in a WHERE clause
-2. execute_sql(query): Execute and verify the query
+Tools (respond with JSON {"tool": "<name>", "arguments": {<args>}}):
+- execute_sql: {"query": "SQL"} — execute and verify
+- inspect_values: {"table": "t", "column": "c", "value": "v"} — check if a string literal exists in a WHERE clause
+- final_answer: {"sql": "SQL"} — submit final query
 
-When you need to use a tool, respond ONLY with a JSON object in this exact format:
-{"tool": "execute_sql", "arguments": {"query": "SELECT ..."}}
-or
-{"tool": "inspect_values", "arguments": {"table": "table_name", "column": "col_name", "value": "search_value"}}
+Workflow: write SQL → execute → fix if errors → final_answer. Only use inspect_values for WHERE clause string literals."""
 
-When you have the final answer, respond with:
-{"tool": "final_answer", "arguments": {"sql": "SELECT ..."}}
-
-Workflow:
-1. Translate the plan into SQL
-2. Use inspect_values() for any string literals in WHERE clause (defensive check)
-3. Execute the SQL with execute_sql()
-4. If errors occur, debug and retry"""
-
-        user_prompt = f"""Question: {question}
-
-Selected Schema:
-{selected_schema}
-
-Plan:
-{plan}
-
-Generate and verify the SQL query:"""
+        user_prompt = f"Question: {question}\n\nSchema:\n{selected_schema}\n\nPlan:\n{plan}\n\nGenerate and verify the SQL:"
 
         return system_prompt, user_prompt

@@ -254,12 +254,13 @@ class TestPromptBuilder:
         system_prompt, user_prompt = PromptBuilder.build_fewshot_pro_case_generation_prompt(
             question="How many users are there?",
             gold_sql="SELECT COUNT(*) FROM users",
-            schema=self.schema_str,
         )
         assert "SQL teacher" in system_prompt or "teacher" in system_prompt.lower()
         assert "How many users are there?" in user_prompt
         assert "SELECT COUNT(*) FROM users" in user_prompt
         assert "Step" in user_prompt
+        # Schema should NOT be in the prompt (optimization 1)
+        assert "CREATE TABLE" not in user_prompt
 
     def test_build_fewshot_pro_prompt(self):
         """Test few-shot pro SQL generation prompt."""
@@ -274,6 +275,8 @@ class TestPromptBuilder:
         assert logic_chain in user_prompt
         assert "How many users are there?" in user_prompt
         assert "test_db" in user_prompt
+        # Optimization 5: system prompt should discourage explanation after SQL
+        assert "explanation" in system_prompt.lower()
 
     def test_build_multi_role_selector_prompt(self):
         """Test multi-role Selector prompt."""
@@ -449,7 +452,8 @@ class TestWorkflowStrategyHelpers:
         result = self.workflow._extract_selected_schema(phase1_response, "FULL SCHEMA")
         assert "users" in result
         assert "orders" in result
-        assert "FULL SCHEMA" in result
+        # After optimization, full schema should NOT be appended
+        assert "FULL SCHEMA" not in result
 
     def test_extract_selected_schema_fallback(self):
         """Fall back to full schema when Phase 1 output is unparseable."""
@@ -560,32 +564,60 @@ class TestMultiRoleAgentHelpers:
         assert result is None
 
     def test_parse_selector_output_valid(self):
-        """Selector output with tables and columns extracts a reduced schema."""
+        """Selector output with tables extracts a filtered schema."""
+        from src.data_loader.models import ColumnInfo, TableInfo, SchemaInfo, Sample
+
+        schema = SchemaInfo(
+            db_id="test_db",
+            tables=[
+                TableInfo("users", [ColumnInfo("id", "number", True), ColumnInfo("name", "text")]),
+                TableInfo("orders", [ColumnInfo("amount", "number", False)]),
+                TableInfo("products", [ColumnInfo("pid", "number", True)]),
+            ],
+            foreign_keys=[],
+        )
+        sample = Sample(
+            dataset="spider", sample_id="s001", db_id="test_db",
+            question="q", gold_sql="SELECT 1", schema=schema, db_path=":memory:",
+        )
         response = (
             "Selected Tables: [users, orders]\n"
             "Selected Columns: [users.id, orders.amount]\n"
-            "Reasoning: needed for join."
         )
-        result = self.agent._parse_selector_output(response, "FULL SCHEMA")
+        result = self.agent._parse_selector_output(response, sample)
         assert "users" in result
         assert "orders" in result
-        assert "FULL SCHEMA" in result
+        # Filtered schema should NOT contain unselected tables
+        assert "products" not in result
 
     def test_parse_selector_output_fallback(self):
         """Selector output without tables falls back to full schema."""
-        result = self.agent._parse_selector_output(
-            "I cannot determine the tables.", "FULL SCHEMA"
-        )
-        assert result == "FULL SCHEMA"
-
-    def test_build_table_list(self):
-        """Table list contains all table names."""
         from src.data_loader.models import ColumnInfo, TableInfo, SchemaInfo, Sample
 
         schema = SchemaInfo(
             db_id="test_db",
             tables=[
                 TableInfo("users", [ColumnInfo("id", "number", True)]),
+            ],
+            foreign_keys=[],
+        )
+        sample = Sample(
+            dataset="spider", sample_id="s001", db_id="test_db",
+            question="q", gold_sql="SELECT 1", schema=schema, db_path=":memory:",
+        )
+        result = self.agent._parse_selector_output(
+            "I cannot determine the tables.", sample
+        )
+        assert "users" in result
+
+    def test_build_table_list(self):
+        """Table list contains table names and column names."""
+        from src.data_loader.models import ColumnInfo, TableInfo, SchemaInfo, Sample
+
+        schema = SchemaInfo(
+            db_id="test_db",
+            tables=[
+                TableInfo("users", [ColumnInfo("id", "number", True), ColumnInfo("name", "text")]),
                 TableInfo("orders", [ColumnInfo("amount", "number", False)]),
             ],
             foreign_keys=[],
@@ -602,6 +634,10 @@ class TestMultiRoleAgentHelpers:
         table_list = self.agent._build_table_list(sample)
         assert "users" in table_list
         assert "orders" in table_list
+        # Column names should be included
+        assert "id" in table_list
+        assert "name" in table_list
+        assert "amount" in table_list
 
 
 class TestUnifiedLLMClientConversationLog:
@@ -610,8 +646,9 @@ class TestUnifiedLLMClientConversationLog:
     def setup_method(self):
         """Ensure class-level disabled state is clean before each test."""
         from src.common.llm_client import UnifiedLLMClient
-        UnifiedLLMClient._permanently_disabled.clear()
-        UnifiedLLMClient._temporarily_disabled.clear()
+        UnifiedLLMClient._permanently_disabled_models.clear()
+        UnifiedLLMClient._temporarily_disabled_providers.clear()
+        UnifiedLLMClient._temporarily_disabled_models.clear()
 
     def _make_client(self, model="gpt-4o-mini"):
         from src.common.llm_client import UnifiedLLMClient
@@ -706,69 +743,69 @@ class TestUnifiedLLMClientConversationLog:
         assert client._get_provider() == "vectorengine"
 
     def test_permanently_disabled_raises(self):
-        """A permanently disabled provider raises RuntimeError on the next call."""
+        """A permanently disabled model raises RuntimeError on the next call."""
         from src.common.llm_client import UnifiedLLMClient
-        UnifiedLLMClient._permanently_disabled.add("vectorengine")
+        UnifiedLLMClient._permanently_disabled_models.add("gpt-4o-mini")
         client = self._make_client("gpt-4o-mini")
         with pytest.raises(RuntimeError, match="permanently disabled"):
-            client._check_provider_available("vectorengine")
+            client._check_provider_available("vectorengine", "gpt-4o-mini")
 
     def test_temporarily_disabled_raises_during_cooldown(self):
         """A temporarily disabled provider raises RuntimeError before the cooldown expires."""
         from src.common.llm_client import UnifiedLLMClient
-        UnifiedLLMClient._temporarily_disabled["deepseek"] = time.monotonic() + 90
+        UnifiedLLMClient._temporarily_disabled_providers["deepseek"] = time.monotonic() + 90
         client = self._make_client("deepseek-v3")
         with pytest.raises(RuntimeError, match="temporarily disabled"):
-            client._check_provider_available("deepseek")
+            client._check_provider_available("deepseek", "deepseek-v3")
 
     def test_temporarily_disabled_re_enables_after_expiry(self):
         """A temporarily disabled provider is re-enabled once its cooldown expires."""
         from src.common.llm_client import UnifiedLLMClient
         # Set expiry in the past
-        UnifiedLLMClient._temporarily_disabled["deepseek"] = time.monotonic() - 1
+        UnifiedLLMClient._temporarily_disabled_providers["deepseek"] = time.monotonic() - 1
         client = self._make_client("deepseek-v3")
         # Should NOT raise — and the entry should be cleaned up
-        client._check_provider_available("deepseek")
-        assert "deepseek" not in UnifiedLLMClient._temporarily_disabled
+        client._check_provider_available("deepseek", "deepseek-v3")
+        assert "deepseek" not in UnifiedLLMClient._temporarily_disabled_providers
 
     def test_handle_api_error_quota_permanently_disables(self):
-        """Quota-exceeded errors permanently disable the provider."""
+        """Quota-exceeded errors permanently disable the model."""
         from src.common.llm_client import UnifiedLLMClient
         client = self._make_client("gpt-4o-mini")
         error = RuntimeError("quota exceeded for this model")
-        client._handle_api_error("vectorengine", error)
-        assert "vectorengine" in UnifiedLLMClient._permanently_disabled
+        client._handle_api_error("vectorengine", "gpt-4o-mini", error)
+        assert "gpt-4o-mini" in UnifiedLLMClient._permanently_disabled_models
 
     def test_handle_api_error_model_not_found_permanently_disables(self):
-        """'Model not found' errors permanently disable the provider."""
+        """'Model not found' errors permanently disable the model."""
         from src.common.llm_client import UnifiedLLMClient
         client = self._make_client("gpt-4o-mini")
         error = RuntimeError("The model 'xyz' does not exist")
-        client._handle_api_error("vectorengine", error)
-        assert "vectorengine" in UnifiedLLMClient._permanently_disabled
+        client._handle_api_error("vectorengine", "gpt-4o-mini", error)
+        assert "gpt-4o-mini" in UnifiedLLMClient._permanently_disabled_models
 
     def test_handle_api_error_rate_limit_temporarily_disables(self):
         """Rate-limit errors temporarily disable the provider for 90 s."""
         from src.common.llm_client import UnifiedLLMClient, _TEMP_DISABLE_SECONDS
         client = self._make_client("deepseek-v3")
         error = RuntimeError("rate limit exceeded: too many requests")
-        client._handle_api_error("deepseek", error)
-        assert "deepseek" in UnifiedLLMClient._temporarily_disabled
-        remaining = UnifiedLLMClient._temporarily_disabled["deepseek"] - time.monotonic()
+        client._handle_api_error("deepseek", "deepseek-v3", error)
+        assert "deepseek" in UnifiedLLMClient._temporarily_disabled_providers
+        remaining = UnifiedLLMClient._temporarily_disabled_providers["deepseek"] - time.monotonic()
         assert 0 < remaining <= _TEMP_DISABLE_SECONDS
 
     def test_handle_api_error_generic_temporarily_disables(self):
-        """Generic API errors temporarily disable the provider for 90 s."""
+        """Generic API errors temporarily disable the model for 90 s."""
         from src.common.llm_client import UnifiedLLMClient, _TEMP_DISABLE_SECONDS
         client = self._make_client("deepseek-v3")
         error = RuntimeError("connection timeout")
-        client._handle_api_error("deepseek", error)
-        assert "deepseek" in UnifiedLLMClient._temporarily_disabled
+        client._handle_api_error("deepseek", "deepseek-v3", error)
+        assert "deepseek-v3" in UnifiedLLMClient._temporarily_disabled_models
 
     def test_call_internal_raises_when_provider_disabled(self):
-        """_call_internal raises RuntimeError immediately if provider is disabled."""
+        """_call_internal raises RuntimeError immediately if model is disabled."""
         from src.common.llm_client import UnifiedLLMClient
-        UnifiedLLMClient._permanently_disabled.add("vectorengine")
+        UnifiedLLMClient._permanently_disabled_models.add("gpt-4o-mini")
         client = self._make_client("gpt-4o-mini")
         with pytest.raises(RuntimeError, match="permanently disabled"):
             client._call_internal([{"role": "user", "content": "hi"}])

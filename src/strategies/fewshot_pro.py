@@ -122,7 +122,6 @@ class FewShotProStrategy(BaseStrategyExecutor):
                 PromptBuilder.build_fewshot_pro_case_generation_prompt(
                     question=sample.question,
                     gold_sql=sample.gold_sql,
-                    schema=schema_text,
                 )
             )
             logic_chain = self._call_llm(llm_client, system_prompt, user_prompt, metrics)
