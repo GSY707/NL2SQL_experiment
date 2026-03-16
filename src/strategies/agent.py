@@ -114,6 +114,8 @@ class AgentStrategy(BaseStrategyExecutor):
                     "query": query,
                     "result": tool_result,
                 })
+                if hasattr(llm_client, 'log_tool_call'):
+                    llm_client.log_tool_call(tool_name, tool_args, tool_result)
 
             # ── Handle tool: inspect_values ───────────────────────────
             elif tool_name == "inspect_values":
@@ -129,6 +131,8 @@ class AgentStrategy(BaseStrategyExecutor):
                     "value": value,
                     "result": tool_result,
                 })
+                if hasattr(llm_client, 'log_tool_call'):
+                    llm_client.log_tool_call(tool_name, tool_args, tool_result)
 
             else:
                 tool_result = f"Unknown tool '{tool_name}'. Available tools: execute_sql, inspect_values, final_answer."

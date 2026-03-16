@@ -3,6 +3,7 @@ Unit tests for Strategy Executors module.
 """
 
 import pytest
+import time
 from src.strategies.models import StrategyMetrics, StrategyResult
 from src.strategies.sql_extractor import SQLExtractor
 from src.strategies.prompt_builder import PromptBuilder
@@ -464,6 +465,176 @@ class TestStrategyFactory:
         from src.strategies.factory import StrategyFactory
         with pytest.raises(ValueError):
             StrategyFactory.create_strategy("nonexistent_strategy", {})
+
+
+class TestUnifiedLLMClientConversationLog:
+    """Tests for UnifiedLLMClient conversation logging and API error handling."""
+
+    def setup_method(self):
+        """Ensure class-level disabled state is clean before each test."""
+        from src.common.llm_client import UnifiedLLMClient
+        UnifiedLLMClient._permanently_disabled.clear()
+        UnifiedLLMClient._temporarily_disabled.clear()
+
+    def _make_client(self, model="gpt-4o-mini"):
+        from src.common.llm_client import UnifiedLLMClient
+        return UnifiedLLMClient(model_name=model, config={})
+
+    # ── Conversation log ─────────────────────────────────────────────
+
+    def test_conversation_log_starts_empty(self):
+        """A freshly created client has an empty conversation log."""
+        client = self._make_client()
+        assert client.conversation_log == []
+
+    def test_reset_conversation_log(self):
+        """reset_conversation_log clears the log and resets the message counter."""
+        client = self._make_client()
+        client.conversation_log = ["sys: hello", "user: world"]
+        client._logged_msg_count = 5
+        client.reset_conversation_log()
+        assert client.conversation_log == []
+        assert client._logged_msg_count == 0
+
+    def test_log_tool_call_appends_entries(self):
+        """log_tool_call adds LLM: call_tool(…) and tool: … entries."""
+        client = self._make_client()
+        client.log_tool_call("execute_sql", {"query": "SELECT 1"}, "Columns: 1\n1")
+        assert len(client.conversation_log) == 2
+        assert client.conversation_log[0].startswith("LLM: call_tool(execute_sql,")
+        assert '"query": "SELECT 1"' in client.conversation_log[0]
+        assert client.conversation_log[1] == "tool: Columns: 1\n1"
+
+    def test_log_tool_call_non_serialisable_args(self):
+        """log_tool_call falls back to str() if args are not JSON-serialisable."""
+        client = self._make_client()
+        client.log_tool_call("inspect_values", {"obj": object()}, "result")
+        assert client.conversation_log[0].startswith("LLM: call_tool(inspect_values,")
+
+    def test_call_chat_logs_new_messages_only(self):
+        """
+        call_chat logs only messages that were not logged in a previous call,
+        preventing duplicates when the agent grows its message list across turns.
+        The assistant response is appended by the caller after call_chat returns;
+        the counter advance ensures it is NOT re-logged as history on the next call.
+        """
+        client = self._make_client()
+        # Patch _call_internal to return a stub so no real API call is made.
+        from src.common.llm_client import LLMResponse, LLMUsage
+        stub = LLMResponse(text="SELECT 1", usage=LLMUsage())
+        client._call_internal = lambda *a, **kw: stub
+
+        messages = [
+            {"role": "system", "content": "be helpful"},
+            {"role": "user", "content": "first question"},
+        ]
+        client.call_chat(messages)
+        # Should have logged sys + user + LLM
+        assert "sys: be helpful" in client.conversation_log
+        assert "user: first question" in client.conversation_log
+        assert "LLM: SELECT 1" in client.conversation_log
+        count_after_first_call = len(client.conversation_log)
+
+        # Simulate agent appending assistant response + new user turn
+        messages.append({"role": "assistant", "content": "SELECT 1"})
+        messages.append({"role": "user", "content": "second question"})
+        client.call_chat(messages)
+
+        new_entries = client.conversation_log[count_after_first_call:]
+        # Only the new user message and the new LLM response appear
+        assert "user: second question" in new_entries
+        assert "LLM: SELECT 1" in new_entries
+        # The system prompt and first user message must NOT appear again
+        assert "sys: be helpful" not in new_entries
+        assert "user: first question" not in new_entries
+        # The assistant message from history must also NOT be duplicated
+        assert not any("history" in e for e in new_entries)
+
+    # ── Provider availability helpers ────────────────────────────────
+
+    def test_get_provider_deepseek(self):
+        client = self._make_client("deepseek-v3")
+        assert client._get_provider() == "deepseek"
+
+    def test_get_provider_gemini(self):
+        client = self._make_client("gemini-1.5-flash")
+        assert client._get_provider() == "gemini"
+
+    def test_get_provider_longcat(self):
+        client = self._make_client("longcat-gpt-4o")
+        assert client._get_provider() == "longcat"
+
+    def test_get_provider_default_vectorengine(self):
+        client = self._make_client("gpt-4o-mini")
+        assert client._get_provider() == "vectorengine"
+
+    def test_permanently_disabled_raises(self):
+        """A permanently disabled provider raises RuntimeError on the next call."""
+        from src.common.llm_client import UnifiedLLMClient
+        UnifiedLLMClient._permanently_disabled.add("vectorengine")
+        client = self._make_client("gpt-4o-mini")
+        with pytest.raises(RuntimeError, match="permanently disabled"):
+            client._check_provider_available("vectorengine")
+
+    def test_temporarily_disabled_raises_during_cooldown(self):
+        """A temporarily disabled provider raises RuntimeError before the cooldown expires."""
+        from src.common.llm_client import UnifiedLLMClient
+        UnifiedLLMClient._temporarily_disabled["deepseek"] = time.monotonic() + 90
+        client = self._make_client("deepseek-v3")
+        with pytest.raises(RuntimeError, match="temporarily disabled"):
+            client._check_provider_available("deepseek")
+
+    def test_temporarily_disabled_re_enables_after_expiry(self):
+        """A temporarily disabled provider is re-enabled once its cooldown expires."""
+        from src.common.llm_client import UnifiedLLMClient
+        # Set expiry in the past
+        UnifiedLLMClient._temporarily_disabled["deepseek"] = time.monotonic() - 1
+        client = self._make_client("deepseek-v3")
+        # Should NOT raise — and the entry should be cleaned up
+        client._check_provider_available("deepseek")
+        assert "deepseek" not in UnifiedLLMClient._temporarily_disabled
+
+    def test_handle_api_error_quota_permanently_disables(self):
+        """Quota-exceeded errors permanently disable the provider."""
+        from src.common.llm_client import UnifiedLLMClient
+        client = self._make_client("gpt-4o-mini")
+        error = RuntimeError("quota exceeded for this model")
+        client._handle_api_error("vectorengine", error)
+        assert "vectorengine" in UnifiedLLMClient._permanently_disabled
+
+    def test_handle_api_error_model_not_found_permanently_disables(self):
+        """'Model not found' errors permanently disable the provider."""
+        from src.common.llm_client import UnifiedLLMClient
+        client = self._make_client("gpt-4o-mini")
+        error = RuntimeError("The model 'xyz' does not exist")
+        client._handle_api_error("vectorengine", error)
+        assert "vectorengine" in UnifiedLLMClient._permanently_disabled
+
+    def test_handle_api_error_rate_limit_temporarily_disables(self):
+        """Rate-limit errors temporarily disable the provider for 90 s."""
+        from src.common.llm_client import UnifiedLLMClient, _TEMP_DISABLE_SECONDS
+        client = self._make_client("deepseek-v3")
+        error = RuntimeError("rate limit exceeded: too many requests")
+        client._handle_api_error("deepseek", error)
+        assert "deepseek" in UnifiedLLMClient._temporarily_disabled
+        remaining = UnifiedLLMClient._temporarily_disabled["deepseek"] - time.monotonic()
+        assert 0 < remaining <= _TEMP_DISABLE_SECONDS
+
+    def test_handle_api_error_generic_temporarily_disables(self):
+        """Generic API errors temporarily disable the provider for 90 s."""
+        from src.common.llm_client import UnifiedLLMClient, _TEMP_DISABLE_SECONDS
+        client = self._make_client("deepseek-v3")
+        error = RuntimeError("connection timeout")
+        client._handle_api_error("deepseek", error)
+        assert "deepseek" in UnifiedLLMClient._temporarily_disabled
+
+    def test_call_internal_raises_when_provider_disabled(self):
+        """_call_internal raises RuntimeError immediately if provider is disabled."""
+        from src.common.llm_client import UnifiedLLMClient
+        UnifiedLLMClient._permanently_disabled.add("vectorengine")
+        client = self._make_client("gpt-4o-mini")
+        with pytest.raises(RuntimeError, match="permanently disabled"):
+            client._call_internal([{"role": "user", "content": "hi"}])
 
 
 if __name__ == "__main__":
