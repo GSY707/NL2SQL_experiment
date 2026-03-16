@@ -11,6 +11,7 @@ from .fewshot_selector import FewShotExampleSelector
 from .fewshot_pro import FewShotProStrategy
 from .workflow import WorkflowStrategy
 from .agent import AgentStrategy
+from .agent_multi_role import MultiRoleAgentStrategy
 from .vanna_strategy import VannaStrategy
 
 __all__ = [
@@ -21,5 +22,6 @@ __all__ = [
     'FewShotProStrategy',
     'WorkflowStrategy',
     'AgentStrategy',
+    'MultiRoleAgentStrategy',
     'VannaStrategy',
 ]
