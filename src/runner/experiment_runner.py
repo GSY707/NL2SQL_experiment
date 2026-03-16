@@ -116,10 +116,19 @@ class ExperimentRunner:
             if sample.sample_id in completed_ids:
                 tracker.update(sample.sample_id, "skipped")
                 continue
-            
+
+            # Reset conversation log before each sample so each record is independent.
+            if hasattr(llm_client, 'reset_conversation_log'):
+                llm_client.reset_conversation_log()
+
             # Execute strategy on sample
             result = strategy.execute(sample, llm_client, self.config)
-            
+
+            # Capture per-sample conversation log for debugging.
+            conversation_log = []
+            if hasattr(llm_client, 'conversation_log'):
+                conversation_log = list(llm_client.conversation_log)
+
             # Create log record
             record = {
                 "dataset": exp_config.dataset,
@@ -140,6 +149,7 @@ class ExperimentRunner:
                         "execution_time_ms": result.metrics.execution_time_ms
                     }
                 },
+                "conversation_log": conversation_log,
                 "timestamp": datetime.now().isoformat()
             }
             

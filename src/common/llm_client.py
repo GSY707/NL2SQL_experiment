@@ -1,14 +1,52 @@
 import os
+import json
 import logging
+import time
 import requests
 import yaml
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 from google import genai
 from google.genai import types
 from openai import OpenAI
 
 logger = logging.getLogger(__name__)
+
+# ── Error pattern classification ──────────────────────────────────────────────
+# Errors matching these patterns permanently disable the provider for this session.
+_PERMANENT_ERROR_PATTERNS = [
+    "model not found",
+    "no such model",
+    "model_not_found",
+    "does not exist",
+    "quota exceeded",
+    "insufficient_quota",
+    "insufficient funds",
+    "payment required",
+    "payment_required",
+    "billing hard limit",
+    "account has been deactivated",
+    "organization has been disabled",
+    # Chinese patterns
+    "没有此模型",
+    "配额达到上限",
+    "余额不足",
+]
+
+# Errors matching these patterns temporarily disable the provider for 90 seconds.
+_RESOURCE_EXHAUSTED_PATTERNS = [
+    "resource exhausted",
+    "rate limit",
+    "too many requests",
+    "429",
+    "requests per",
+    # Chinese patterns
+    "资源耗尽",
+]
+
+# How long to disable a provider after a transient error (seconds).
+_TEMP_DISABLE_SECONDS = 90
 
 
 @dataclass
@@ -35,12 +73,31 @@ class UnifiedLLMClient:
       - LongCat    (OpenAI SDK, base_url=longcat)
       - Gemini     (google-genai SDK, Vertex AI)
       - VectorEngine (REST API, OpenAI proxy)
+
+    API availability tracking (class-level, shared across instances):
+      - Providers that return "model not found" or "quota exceeded" are permanently
+        disabled for the remainder of the Python session.
+      - Providers that return other API errors (resource exhausted, network errors,
+        etc.) are temporarily disabled for _TEMP_DISABLE_SECONDS seconds.
+
+    Conversation logging (instance-level):
+      - Each call to generate() or call_chat() appends entries to conversation_log
+        in the format: "sys: …", "user: …", "LLM: …", "tool: …".
+      - Call reset_conversation_log() before processing a new sample.
+      - Call log_tool_call() from agent strategies to record tool interactions.
     """
+
+    # Class-level API availability state (shared across all instances).
+    _permanently_disabled: ClassVar[set[str]] = set()
+    _temporarily_disabled: ClassVar[dict[str, float]] = {}  # provider -> expiry timestamp
 
     def __init__(self, model_name="gpt-4o-mini", config=None):
         self.model_name = model_name
         self.config = config or {}
         self.last_usage = LLMUsage()
+        # Per-instance conversation log.
+        self.conversation_log: list[str] = []
+        self._logged_msg_count: int = 0  # tracks how many messages from call_chat have been logged
         self._load_keys()
         self._init_clients()
 
@@ -87,6 +144,84 @@ class UnifiedLLMClient:
             self.longcat_client = None
 
     # ------------------------------------------------------------------
+    # Conversation log helpers
+    # ------------------------------------------------------------------
+
+    def reset_conversation_log(self) -> None:
+        """Clear the conversation log before processing a new sample."""
+        self.conversation_log = []
+        self._logged_msg_count = 0
+
+    def log_tool_call(self, tool_name: str, args: dict, result: str) -> None:
+        """
+        Append a tool-call entry and its result to the conversation log.
+        Should be called by agent strategies after executing each tool.
+        """
+        try:
+            args_str = json.dumps(args, ensure_ascii=False)
+        except Exception:
+            args_str = str(args)
+        self.conversation_log.append(f"LLM: call_tool({tool_name}, {args_str})")
+        self.conversation_log.append(f"tool: {result}")
+
+    # ------------------------------------------------------------------
+    # Provider availability helpers
+    # ------------------------------------------------------------------
+
+    def _get_provider(self) -> str:
+        """Return the provider key for the current model."""
+        model_lower = self.model_name.lower()
+        if "longcat" in model_lower:
+            return "longcat"
+        if "gemini" in model_lower:
+            return "gemini"
+        if "deepseek" in model_lower:
+            return "deepseek"
+        return "vectorengine"
+
+    @classmethod
+    def _check_provider_available(cls, provider: str) -> None:
+        """Raise RuntimeError if the provider is currently disabled."""
+        if provider in cls._permanently_disabled:
+            raise RuntimeError(
+                f"Provider '{provider}' is permanently disabled due to a previous fatal error "
+                f"(model not found / quota exceeded)."
+            )
+        if provider in cls._temporarily_disabled:
+            expiry = cls._temporarily_disabled[provider]
+            remaining = expiry - time.monotonic()
+            if remaining > 0:
+                raise RuntimeError(
+                    f"Provider '{provider}' is temporarily disabled for "
+                    f"{int(remaining) + 1}s due to a recent API error."
+                )
+            # Cooldown has expired — re-enable.
+            del cls._temporarily_disabled[provider]
+
+    @classmethod
+    def _handle_api_error(cls, provider: str, error: Exception) -> None:
+        """Classify an API error and update the provider's availability state."""
+        error_str = str(error).lower()
+
+        if any(pat in error_str for pat in _PERMANENT_ERROR_PATTERNS):
+            logger.error(
+                f"Permanently disabling provider '{provider}' due to fatal error: {error}"
+            )
+            cls._permanently_disabled.add(provider)
+        elif any(pat in error_str for pat in _RESOURCE_EXHAUSTED_PATTERNS):
+            logger.warning(
+                f"Temporarily disabling provider '{provider}' for "
+                f"{_TEMP_DISABLE_SECONDS}s (resource exhausted): {error}"
+            )
+            cls._temporarily_disabled[provider] = time.monotonic() + _TEMP_DISABLE_SECONDS
+        else:
+            logger.warning(
+                f"Temporarily disabling provider '{provider}' for "
+                f"{_TEMP_DISABLE_SECONDS}s (API error): {error}"
+            )
+            cls._temporarily_disabled[provider] = time.monotonic() + _TEMP_DISABLE_SECONDS
+
+    # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
@@ -94,20 +229,54 @@ class UnifiedLLMClient:
         """
         Generate response from system + user prompts.
         Returns LLMResponse with text and token usage.
+        Appends entries to conversation_log.
         """
+        # Log the outgoing prompts.
+        if system_prompt:
+            self.conversation_log.append(f"sys: {system_prompt}")
+        self.conversation_log.append(f"user: {user_prompt}")
+
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": user_prompt})
-        return self._call_internal(messages, temperature)
+        result = self._call_internal(messages, temperature)
+
+        self.conversation_log.append(f"LLM: {result.text}")
+        return result
 
     def call_chat(self, messages, temperature=0.7, tools=None) -> str:
         """
         Unified chat method returning plain text.
         Backward-compatible for Agent strategy and Vanna.
         Token usage is stored in self.last_usage after each call.
+        Appends only *new* messages to conversation_log to avoid duplicating history.
+        Assistant messages from history are prefixed with "LLM (history):" to
+        distinguish them from fresh responses.
         """
+        # Log only messages that haven't been logged yet (avoids re-logging history
+        # when the agent calls this method multiple times with a growing message list).
+        for msg in messages[self._logged_msg_count:]:
+            role = msg.get("role", "")
+            content = msg.get("content", "")
+            if role == "system":
+                self.conversation_log.append(f"sys: {content}")
+            elif role == "user":
+                self.conversation_log.append(f"user: {content}")
+            elif role == "assistant":
+                # This branch is reached only when the counter drifts out of sync
+                # (e.g. if reset_conversation_log is called mid-session).  Label
+                # these entries clearly to distinguish them from live responses.
+                self.conversation_log.append(f"LLM (history): {content}")
+
+        # Advance the counter to the end of the current message list so the next
+        # call only logs newly appended messages.
+        self._logged_msg_count = len(messages)
+
         result = self._call_internal(messages, temperature, tools)
+        self.conversation_log.append(f"LLM: {result.text}")
+        # Advance past the fresh LLM response that the caller will append next.
+        self._logged_msg_count += 1
         return result.text
 
     # ------------------------------------------------------------------
@@ -115,17 +284,23 @@ class UnifiedLLMClient:
     # ------------------------------------------------------------------
 
     def _call_internal(self, messages, temperature=0.7, tools=None) -> LLMResponse:
-        """Route to the appropriate provider and track usage."""
-        model_lower = self.model_name.lower()
+        """Route to the appropriate provider, check availability, and track usage."""
+        provider = self._get_provider()
+        self._check_provider_available(provider)
 
-        if "longcat" in model_lower:
-            result = self._call_longcat(messages, temperature, tools)
-        elif "gemini" in model_lower:
-            result = self._call_gemini_vertex(messages, temperature, tools)
-        elif "deepseek" in model_lower:
-            result = self._call_deepseek_direct(messages, temperature, tools)
-        else:
-            result = self._call_vectorengine(messages, temperature, tools)
+        model_lower = self.model_name.lower()
+        try:
+            if "longcat" in model_lower:
+                result = self._call_longcat(messages, temperature, tools)
+            elif "gemini" in model_lower:
+                result = self._call_gemini_vertex(messages, temperature, tools)
+            elif "deepseek" in model_lower:
+                result = self._call_deepseek_direct(messages, temperature, tools)
+            else:
+                result = self._call_vectorengine(messages, temperature, tools)
+        except Exception as exc:
+            self._handle_api_error(provider, exc)
+            raise
 
         self.last_usage = result.usage
         return result
