@@ -62,7 +62,7 @@ strategies:
     example_source: "config/fewshot_examples.yaml"
     selection_strategy: "by_difficulty"   # by_difficulty | random | mixed
 
-  # Few-shot Pro 配置 (向量检索)
+  # Few-shot Pro 配置 (向量检索) 存在问题，见todo
   fewshot_pro:
     index_path: "data/fewshot_pro_chromadb"
     n_results: 1

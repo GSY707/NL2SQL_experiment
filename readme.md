@@ -23,6 +23,9 @@
 - **[向量数据库选型报告](文档/项目文档/L1/向量数据库选型报告.md)**: ChromaDB vs FAISS 选型分析，最终选定 ChromaDB。
 - **[数据准备指南](文档/项目文档/数据准备指南.md)**: 各数据集的下载与放置说明。
 
+### 5. L2 模块设计
+待补充：文档/项目文档/L2/
+
 ## 🚀 当前状态 (Status)
 
 > **当前阶段**: 阶段6 — 综合测试与优化 (Final Review) - **进行中**
@@ -253,7 +256,7 @@ python -m pytest test/test_integration.py -v
 | Direct Baseline | ✅ | 零样本直接生成 |
 | Few-shot Baseline | ✅ | 基于固定示例的少样本学习 |
 | Self-correction | ✅ | 带执行反馈的自我纠错 |
-| Few-shot Pro | ✅ | 向量检索相似样本 (ChromaDB) |
+| Few-shot Pro | ✅ | 利用llm生成相似样本 |
 | Workflow Strategy | ✅ | 三阶段推理工作流 (分析→生成→验证) |
 | Agent Strategy | ✅ | 工具使用型 Agent (execute_sql, inspect_values) |
 | Vanna Strategy | ✅ | Vanna RAG 框架集成 |
@@ -289,7 +292,7 @@ src/
 │   ├── baseline_fewshot.py
 │   ├── self_correction.py
 │   ├── fewshot_selector.py     # Few-shot 示例选择器
-│   ├── fewshot_pro.py          # Few-shot Pro (向量检索)
+│   ├── fewshot_pro.py          # Few-shot Pro (LLM生成案例，存在问题，需要修改)
 │   ├── workflow.py             # Workflow 策略 (三阶段推理)
 │   ├── agent.py                # Agent 策略 (工具使用)
 │   ├── vanna_strategy.py       # Vanna RAG 策略
@@ -324,5 +327,3 @@ MIT License
 
 ---
 
-**最后更新**: 2026-02-08  
-**开发状态**: 阶段5完成，进入阶段6综合测试

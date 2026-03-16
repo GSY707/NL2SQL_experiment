@@ -3,6 +3,7 @@ keys.yaml
 
 # 数据文件夹
 data/
+任务归档/
 
 # Python相关
 __pycache__/

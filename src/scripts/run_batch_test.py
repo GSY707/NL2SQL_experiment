@@ -1,11 +1,13 @@
 """
 Batch End-to-End Test Script
 
-Runs experiments across all datasets × all models with 100 samples each.
-Uses concurrent execution for different models on the same dataset.
+Runs experiments across all datasets × models × strategies.
+Uses concurrent execution with per-provider concurrency limits.
 
 Usage:
     python -m src.scripts.run_batch_test [--samples 100] [--dry-run]
+    python -m src.scripts.run_batch_test --strategies baseline_direct baseline_fewshot
+    python -m src.scripts.run_batch_test --models deepseek-chat LongCat-Flash-Lite --batch
 """
 
 import argparse
@@ -14,6 +16,7 @@ import os
 import sys
 import time
 import logging
+import threading
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -31,26 +34,87 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# ============================================================
 # Configuration
-DATASETS = ["spider", "bird", "cosql"]  # spider2 excluded (data format mismatch)
+# ============================================================
+#
+# Supported Datasets:
+#   spider, bird, cosql
+#   (spider2 excluded due to data format constraints)
+#
+# Supported Models (by provider):
+#   Provider      | Model Name                      | Notes
+#   ------------- | ------------------------------- | ---------------------------
+#   DeepSeek      | deepseek-chat                   | DeepSeek V3
+#   VectorEngine  | gpt-4o-mini                     | OpenAI via VectorEngine
+#   Gemini        | gemini-2.0-flash-lite           | Vertex AI
+#   Gemini        | gemini-2.0-flash                | Vertex AI
+#   Gemini        | gemini-2.5-flash-lite           | Vertex AI
+#   Gemini        | gemini-3.1-flash-lite           | Vertex AI
+#   LongCat       | LongCat-Flash-Lite              |
+#   LongCat       | LongCat-Flash-Chat              |
+#   LongCat       | LongCat-Flash-Thinking          | Reasoning mode
+#   LongCat       | LongCat-Flash-Thinking-2601     | Reasoning mode
+#
+# Supported Strategies:
+#   Name             | Description
+#   ---------------- | ------------------------------------------
+#   baseline_direct  | Zero-shot direct generation
+#   baseline_fewshot | Fixed few-shot examples
+#   self_correction  | Iterative self-correction with exec feedback
+#   fewshot_pro      | Vector-retrieval similar examples (ChromaDB)
+#   workflow         | Three-phase reasoning (analyze→generate→verify)
+#   agent            | Tool-using agent (execute_sql, inspect_values)
+#   vanna            | Vanna RAG framework integration
+#
+# ============================================================
+
+DATASETS = ["spider", "bird", "cosql"]
 MODELS = ["deepseek-chat", "gpt-4o-mini", "gemini-2.0-flash-lite"]
-STRATEGY = "baseline_direct"
+STRATEGIES = ["baseline_direct"]
 SEED = 42
+
+# Per-provider concurrency limits
+PROVIDER_MAX_CONCURRENCY = 3       # Normal mode
+BATCH_PROVIDER_MAX_CONCURRENCY = 10  # Batch API mode
+
+
+def get_provider(model_name: str) -> str:
+    """Determine the LLM provider from model name."""
+    model_lower = model_name.lower()
+    if "longcat" in model_lower:
+        return "longcat"
+    elif "gemini" in model_lower:
+        return "gemini"
+    elif "deepseek" in model_lower:
+        return "deepseek"
+    else:
+        return "vectorengine"
 
 
 def run_single_experiment(
     runner: ExperimentRunner,
     dataset: str,
     model: str,
+    strategy: str,
     n_samples: int,
-    strategy: str = STRATEGY
+    provider_semaphores: dict[str, threading.Semaphore],
 ) -> dict:
-    """Run a single experiment and return results."""
+    """Run a single experiment with provider-level concurrency control."""
+    provider = get_provider(model)
+    semaphore = provider_semaphores.get(provider)
     exp_id = f"{dataset}/{strategy}/{model}"
-    logger.info(f"[START] {exp_id}")
+    logger.info(f"[QUEUED] {exp_id}")
+
     start = time.time()
-    
+
+    # Acquire provider semaphore to respect per-provider concurrency
+    if semaphore:
+        semaphore.acquire()
+
     try:
+        logger.info(f"[START] {exp_id}")
+
         exp_config = ExperimentConfig(
             dataset=dataset,
             strategy=strategy,
@@ -60,12 +124,12 @@ def run_single_experiment(
             max_retries=3,
             timeout_per_sample=120,
             resume=True,
-            auto_evaluate=True
+            auto_evaluate=True,
         )
-        
+
         summary = runner.run(exp_config)
         elapsed = time.time() - start
-        
+
         result = {
             "dataset": dataset,
             "model": model,
@@ -76,20 +140,35 @@ def run_single_experiment(
             "failed": summary.get("failed", 0),
             "elapsed_seconds": round(elapsed, 1),
             "log_path": summary.get("log_path", ""),
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
         }
-        
+
         if "evaluation" in summary:
             eval_data = summary["evaluation"]
             result["execution_accuracy"] = round(eval_data.get("execution_accuracy", 0), 4)
-            result["exact_match_accuracy"] = round(eval_data.get("exact_match_accuracy", 0), 4) if eval_data.get("exact_match_accuracy") is not None else None
+            result["exact_match_accuracy"] = (
+                round(eval_data.get("exact_match_accuracy", 0), 4)
+                if eval_data.get("exact_match_accuracy") is not None
+                else None
+            )
             result["by_difficulty"] = eval_data.get("by_difficulty", {})
         else:
             result["execution_accuracy"] = None
             result["evaluation_error"] = summary.get("evaluation_error", "Unknown")
-        
-        logger.info(f"[DONE] {exp_id} — Exec Acc: {result.get('execution_accuracy', 'N/A')}, Time: {elapsed:.1f}s")
+
+        # Aggregate token usage from the experiment log
+        if result.get("log_path") and os.path.exists(result["log_path"]):
+            total_in, total_out = _aggregate_tokens_from_log(result["log_path"])
+            result["total_input_tokens"] = total_in
+            result["total_output_tokens"] = total_out
+
+        logger.info(
+            f"[DONE] {exp_id} — Exec Acc: {result.get('execution_accuracy', 'N/A')}, "
+            f"Time: {elapsed:.1f}s, Tokens: {result['total_input_tokens']}in/{result['total_output_tokens']}out"
+        )
         return result
-        
+
     except Exception as e:
         elapsed = time.time() - start
         logger.error(f"[FAIL] {exp_id} — {e}")
@@ -103,82 +182,134 @@ def run_single_experiment(
             "error": str(e),
             "elapsed_seconds": round(elapsed, 1),
         }
+    finally:
+        if semaphore:
+            semaphore.release()
 
 
-def generate_report(results: list[dict], output_path: str):
-    """Generate a markdown accuracy report."""
+def _aggregate_tokens_from_log(log_path: str) -> tuple[int, int]:
+    """Read a JSONL log and sum up input/output tokens."""
+    total_in = 0
+    total_out = 0
+    try:
+        with open(log_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                    metrics = record.get("output", {}).get("metrics", {})
+                    total_in += metrics.get("total_input_tokens", 0)
+                    total_out += metrics.get("total_output_tokens", 0)
+                except json.JSONDecodeError:
+                    continue
+    except Exception:
+        pass
+    return total_in, total_out
+
+
+def generate_report(results: list[dict], output_path: str, strategies: list[str], datasets: list[str]):
+    """Generate a markdown accuracy report with token statistics."""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    
+
     lines = [
         f"# NL2SQL 端到端测试报告",
         f"",
         f"**生成时间**: {timestamp}",
-        f"**策略**: {STRATEGY}",
-        f"**每数据集采样数**: 100 samples/difficulty (随机种子: {SEED})",
+        f"**策略**: {', '.join(strategies)}",
+        f"**每难度采样数**: per difficulty (随机种子: {SEED})",
         f"",
         f"## 总览",
         f"",
-        f"| 数据集 | 模型 | 样本数 | 完成数 | 执行准确率 (Exec Acc) | 精确匹配率 (EM) | 用时(s) | 状态 |",
-        f"|--------|------|--------|--------|----------------------|-----------------|---------|------|",
+        f"| 数据集 | 策略 | 模型 | 样本数 | 完成数 | 执行准确率 | 精确匹配率 | Input Tokens | Output Tokens | 用时(s) | 状态 |",
+        f"|--------|------|------|--------|--------|-----------|-----------|-------------|--------------|---------|------|",
     ]
-    
-    for r in sorted(results, key=lambda x: (x["dataset"], x["model"])):
+
+    for r in sorted(results, key=lambda x: (x["dataset"], x["strategy"], x["model"])):
         if r["status"] == "completed":
-            exec_acc = f"{r['execution_accuracy']:.2%}" if r.get('execution_accuracy') is not None else "N/A"
-            em_acc = f"{r['exact_match_accuracy']:.2%}" if r.get('exact_match_accuracy') is not None else "—"
+            exec_acc = f"{r['execution_accuracy']:.2%}" if r.get("execution_accuracy") is not None else "N/A"
+            em_acc = f"{r['exact_match_accuracy']:.2%}" if r.get("exact_match_accuracy") is not None else "—"
+            in_tok = f"{r.get('total_input_tokens', 0):,}"
+            out_tok = f"{r.get('total_output_tokens', 0):,}"
             lines.append(
-                f"| {r['dataset']} | {r['model']} | {r.get('total', '?')} | {r.get('completed', '?')} | {exec_acc} | {em_acc} | {r['elapsed_seconds']} | ✅ |"
+                f"| {r['dataset']} | {r['strategy']} | {r['model']} "
+                f"| {r.get('total', '?')} | {r.get('completed', '?')} "
+                f"| {exec_acc} | {em_acc} | {in_tok} | {out_tok} "
+                f"| {r['elapsed_seconds']} | ✅ |"
             )
         else:
             lines.append(
-                f"| {r['dataset']} | {r['model']} | — | — | — | — | {r.get('elapsed_seconds', '?')} | ❌ {r.get('error', 'unknown')[:30]} |"
+                f"| {r['dataset']} | {r['strategy']} | {r['model']} "
+                f"| — | — | — | — | — | — "
+                f"| {r.get('elapsed_seconds', '?')} | ❌ {r.get('error', 'unknown')[:30]} |"
             )
-    
+
     # Per-dataset summary
-    lines.extend([
-        f"",
-        f"## 按数据集汇总",
-        f"",
-    ])
-    
-    for dataset in DATASETS:
+    lines.extend(["", "## 按数据集汇总", ""])
+
+    for dataset in datasets:
         dataset_results = [r for r in results if r["dataset"] == dataset and r["status"] == "completed"]
-        if dataset_results:
-            lines.append(f"### {dataset.upper()}")
-            lines.append(f"")
-            lines.append(f"| 模型 | 执行准确率 | 样本数 | 用时(s) |")
-            lines.append(f"|------|-----------|--------|---------|")
-            for r in dataset_results:
-                exec_acc = f"{r['execution_accuracy']:.2%}" if r.get('execution_accuracy') is not None else "N/A"
-                lines.append(f"| {r['model']} | {exec_acc} | {r.get('total', '?')} | {r['elapsed_seconds']} |")
-            
-            # Difficulty breakdown if available
-            for r in dataset_results:
-                if r.get("by_difficulty"):
-                    lines.append(f"")
-                    lines.append(f"**{r['model']}** 按难度:")
-                    lines.append(f"")
-                    lines.append(f"| 难度 | 数量 | 准确率 |")
-                    lines.append(f"|------|------|--------|")
-                    for diff, metrics in sorted(r["by_difficulty"].items()):
-                        lines.append(f"| {diff} | {metrics.get('count', '?')} | {metrics.get('execution_accuracy', 0):.2%} |")
-            
-            lines.append(f"")
-    
+        if not dataset_results:
+            continue
+
+        lines.append(f"### {dataset.upper()}")
+        lines.append(f"")
+        lines.append(f"| 策略 | 模型 | 执行准确率 | 样本数 | Input Tokens | Output Tokens | 用时(s) |")
+        lines.append(f"|------|------|-----------|--------|-------------|--------------|---------|")
+        for r in dataset_results:
+            exec_acc = f"{r['execution_accuracy']:.2%}" if r.get("execution_accuracy") is not None else "N/A"
+            in_tok = f"{r.get('total_input_tokens', 0):,}"
+            out_tok = f"{r.get('total_output_tokens', 0):,}"
+            lines.append(
+                f"| {r['strategy']} | {r['model']} | {exec_acc} "
+                f"| {r.get('total', '?')} | {in_tok} | {out_tok} | {r['elapsed_seconds']} |"
+            )
+
+        # Difficulty breakdown
+        for r in dataset_results:
+            if r.get("by_difficulty"):
+                lines.append(f"")
+                lines.append(f"**{r['strategy']} / {r['model']}** 按难度:")
+                lines.append(f"")
+                lines.append(f"| 难度 | 数量 | 准确率 |")
+                lines.append(f"|------|------|--------|")
+                for diff, metrics in sorted(r["by_difficulty"].items()):
+                    lines.append(
+                        f"| {diff} | {metrics.get('count', '?')} | {metrics.get('execution_accuracy', 0):.2%} |"
+                    )
+
+        lines.append(f"")
+
+    # Token usage summary
+    lines.extend(["## Token 开销汇总", ""])
+    lines.append("| 数据集 | 策略 | 模型 | Input Tokens | Output Tokens | Total Tokens |")
+    lines.append("|--------|------|------|-------------|--------------|-------------|")
+    for r in sorted(results, key=lambda x: (x.get("dataset", ""), x.get("strategy", ""), x.get("model", ""))):
+        if r["status"] == "completed":
+            in_tok = r.get("total_input_tokens", 0)
+            out_tok = r.get("total_output_tokens", 0)
+            total = in_tok + out_tok
+            lines.append(
+                f"| {r['dataset']} | {r['strategy']} | {r['model']} "
+                f"| {in_tok:,} | {out_tok:,} | {total:,} |"
+            )
+    lines.append("")
+
     # Write report
     report_content = "\n".join(lines)
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(report_content)
-    
+
     # Also save raw results as JSON
     json_path = output_path.replace(".md", ".json")
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2, ensure_ascii=False)
-    
+
     logger.info(f"Report saved to {output_path}")
     logger.info(f"Raw results saved to {json_path}")
-    
+
     # Print summary to console
     print("\n" + "=" * 60)
     print(report_content)
@@ -187,63 +318,92 @@ def generate_report(results: list[dict], output_path: str):
 
 def main():
     parser = argparse.ArgumentParser(description="Batch E2E Test")
-    parser.add_argument("--samples", type=int, default=100, help="Samples per difficulty level")
-    parser.add_argument("--dry-run", action="store_true", help="Print plan without running")
-    parser.add_argument("--parallel-models", type=int, default=1, 
-                        help="Number of models to run in parallel per dataset (default: 1, sequential)")
+    parser.add_argument("--samples", type=int, default=100,
+                        help="Samples per difficulty level")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Print plan without running")
+    parser.add_argument("--datasets", nargs="+", default=DATASETS,
+                        help=f"Datasets to test (default: {' '.join(DATASETS)})")
+    parser.add_argument("--models", nargs="+", default=MODELS,
+                        help="Models to test")
+    parser.add_argument("--strategies", nargs="+", default=STRATEGIES,
+                        help=f"Strategies to test (default: {' '.join(STRATEGIES)})")
+    parser.add_argument("--max-workers", type=int, default=None,
+                        help="Max total parallel workers (default: auto)")
+    parser.add_argument("--batch", action="store_true",
+                        help="Batch mode: increase per-provider concurrency for bulk testing")
     args = parser.parse_args()
-    
-    total_experiments = len(DATASETS) * len(MODELS)
+
+    datasets = args.datasets
+    models = args.models
+    strategies = args.strategies
+
+    # Determine concurrency
+    per_provider = BATCH_PROVIDER_MAX_CONCURRENCY if args.batch else PROVIDER_MAX_CONCURRENCY
+    max_workers = args.max_workers or max(len(models) * len(strategies), per_provider * 2)
+
+    total_experiments = len(datasets) * len(models) * len(strategies)
     print(f"\n=== NL2SQL Batch E2E Test ===")
-    print(f"Datasets: {DATASETS}")
-    print(f"Models: {MODELS}")
-    print(f"Strategy: {STRATEGY}")
+    print(f"Datasets:   {datasets}")
+    print(f"Models:     {models}")
+    print(f"Strategies: {strategies}")
     print(f"Samples per difficulty: {args.samples}")
     print(f"Total experiments: {total_experiments}")
-    print(f"Parallel models: {args.parallel_models}")
+    print(f"Per-provider concurrency: {per_provider}")
+    print(f"Max workers: {max_workers}")
+    print(f"Batch mode: {'ON' if args.batch else 'OFF'}")
     print()
-    
+
     if args.dry_run:
-        for ds in DATASETS:
-            for model in MODELS:
-                print(f"  [PLAN] {ds} / {STRATEGY} / {model}")
-        print("\n(Dry run — no experiments executed)")
+        for ds in datasets:
+            for strat in strategies:
+                for model in models:
+                    provider = get_provider(model)
+                    print(f"  [PLAN] {ds} / {strat} / {model} (provider: {provider})")
+        print(f"\n(Dry run — no experiments executed)")
         return
-    
+
     # Initialize runner
     runner = ExperimentRunner("config.yaml", "path.yaml")
-    
+
+    # Create per-provider semaphores
+    providers = set(get_provider(m) for m in models)
+    provider_semaphores = {p: threading.Semaphore(per_provider) for p in providers}
+
+    # Build experiment list
+    experiments = []
+    for dataset in datasets:
+        for strat in strategies:
+            for model in models:
+                experiments.append((dataset, model, strat))
+
     all_results = []
     total_start = time.time()
-    
-    for dataset in DATASETS:
-        print(f"\n--- Dataset: {dataset} ---")
-        
-        if args.parallel_models > 1:
-            # Run models in parallel for this dataset
-            with ThreadPoolExecutor(max_workers=args.parallel_models) as executor:
-                futures = {}
-                for model in MODELS:
-                    future = executor.submit(
-                        run_single_experiment, runner, dataset, model, args.samples
-                    )
-                    futures[future] = (dataset, model)
-                
-                for future in as_completed(futures):
-                    result = future.result()
-                    all_results.append(result)
-        else:
-            # Sequential execution
-            for model in MODELS:
-                result = run_single_experiment(runner, dataset, model, args.samples)
-                all_results.append(result)
-    
+
+    # Run all experiments with thread pool + per-provider semaphores
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {}
+        for dataset, model, strat in experiments:
+            future = executor.submit(
+                run_single_experiment,
+                runner, dataset, model, strat, args.samples,
+                provider_semaphores,
+            )
+            futures[future] = (dataset, strat, model)
+
+        for future in as_completed(futures):
+            result = future.result()
+            all_results.append(result)
+
     total_elapsed = time.time() - total_start
     print(f"\n=== All experiments complete in {total_elapsed:.1f}s ===")
-    
+
     # Generate report
-    report_path = os.path.join("log", "reports", f"e2e_test_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md")
-    generate_report(all_results, report_path)
+    report_path = os.path.join(
+        "log", "reports",
+        f"e2e_test_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md",
+    )
+    generate_report(all_results, report_path, strategies, datasets)
 
 
 if __name__ == "__main__":

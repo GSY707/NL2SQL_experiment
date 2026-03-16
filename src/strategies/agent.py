@@ -228,6 +228,10 @@ class AgentStrategy(BaseStrategyExecutor):
         """Call LLM with a full message list and update metrics."""
         response = llm_client.call_chat(messages, temperature=0.0)
         metrics.api_calls += 1
+        # Track token usage via last_usage stored by the client
+        if hasattr(llm_client, 'last_usage') and llm_client.last_usage:
+            metrics.total_input_tokens += llm_client.last_usage.prompt_tokens
+            metrics.total_output_tokens += llm_client.last_usage.completion_tokens
         return response if isinstance(response, str) else str(response)
 
     def _parse_tool_call(self, text: str) -> dict[str, Any] | None:

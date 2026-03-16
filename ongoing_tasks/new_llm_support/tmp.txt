@@ -1,0 +1,28 @@
+任务1：添加longcat模型支持，需要测试
+longcat key=ak_24s2yv7gm9ay86g7c45Ij4K65Li3B
+
+longcat需要的模型表：
+LongCat-Flash-Lite
+LongCat-Flash-Chat
+LongCat-Flash-Thinking
+LongCat-Flash-Thinking-2601
+
+任务2：添加更多gemini模型支持
+需要测试并添加支持的gemini模型（vertax AI）
+需要的模型表：
+Gemini 3.1 Flash Lite
+Gemini 2.5 Flash Lite
+Gemini 2.0 Flash
+
+任务3：升级run_batch_test.py
+在“# Configuration”位置，添加注释，写出支持的所有数据库，模型，策略
+升级功能，使其可以一键测试多种策略
+
+任务4：升级多线程
+升级run_batch_test.py和相关文件，利用多线程加快测试
+设置每个LLM服务商的最大并行线程为3
+
+任务5：升级评测中开销统计的部分
+原本只统计了时间，升级到统计时间和token开销
+
+任务6：增加Batch API支持，如果使用Batch API。增加并行数
