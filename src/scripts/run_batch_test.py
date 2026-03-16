@@ -69,8 +69,8 @@ logger = logging.getLogger(__name__)
 #
 # ============================================================
 
-DATASETS = ["spider", "bird", "cosql"]
-MODELS = ["deepseek-chat", "gpt-4o-mini", "gemini-2.0-flash-lite"]
+DATASETS = ["spider"]
+MODELS = ["gemini-2.0-flash-lite"]
 STRATEGIES = ["baseline_direct"]
 SEED = 42
 
