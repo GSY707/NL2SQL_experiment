@@ -6,6 +6,9 @@ data/
 任务归档/
 ongoing_tasks/
 
+# 其他
+note.md
+
 # Python相关
 __pycache__/
 *.py[cod]
