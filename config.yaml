@@ -71,6 +71,8 @@ strategies:
     max_steps: 8
     enable_inspect_values: true
     enable_execute_sql: true
+    tool_result_max_chars: 480
+    canonical_tool_echo: true
 
   # Multi-role Agent 配置 (agent_multi_role)
   agent_multi_role:
@@ -83,3 +85,6 @@ strategies:
     train_with_sql: true
     max_sql_examples: 10
     chromadb_path: "data/vanna_chromadb"
+    n_results: 6
+    max_prompt_tokens: 7000
+    compact_prompt: true

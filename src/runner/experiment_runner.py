@@ -144,6 +144,7 @@ class ExperimentRunner:
                 "gold_sql": sample.gold_sql,
                 "output": {
                     "predicted_sql": result.predicted_sql,
+                    "final_answer_sql": result.predicted_sql,
                     "status": result.status,
                     "error_message": result.error_message,
                     "metrics": {
@@ -151,7 +152,8 @@ class ExperimentRunner:
                         "total_output_tokens": result.metrics.total_output_tokens,
                         "api_calls": result.metrics.api_calls,
                         "execution_time_ms": result.metrics.execution_time_ms
-                    }
+                    },
+                    "intermediate_outputs": result.intermediate_outputs,
                 },
                 "conversation_log": conversation_log,
                 "timestamp": datetime.now().isoformat()

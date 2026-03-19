@@ -48,7 +48,32 @@ _RESOURCE_EXHAUSTED_PATTERNS = [
 ]
 
 # How long to disable a provider after a transient error (seconds).
-_TEMP_DISABLE_SECONDS = 90
+_TEMP_DISABLE_SECONDS = 30
+
+# Max transient retries per single logical LLM call.
+_MAX_TRANSIENT_RETRIES = 6
+
+# Common transient/non-fatal network or service-side error fragments.
+_TRANSIENT_ERROR_PATTERNS = [
+    "temporarily disabled",
+    "timeout",
+    "timed out",
+    "deadline exceeded",
+    "service unavailable",
+    "internal server error",
+    "connection reset",
+    "connection aborted",
+    "connection refused",
+    "read timed out",
+    "unexpected_eof_while_reading",
+    "eof occurred in violation of protocol",
+    "ssl",
+    "503",
+    "500",
+    # Chinese patterns
+    "超时",
+    "服务不可用",
+]
 
 
 @dataclass
@@ -218,6 +243,61 @@ class UnifiedLLMClient:
             del cls._temporarily_disabled_models[model_name]
 
     @classmethod
+    def _wait_until_available(cls, provider: str, model_name: str) -> float:
+        """Block until provider/model cooldown expires. Returns total waited seconds."""
+        waited = 0.0
+
+        while True:
+            # Permanent disable should fail fast.
+            if model_name in cls._permanently_disabled_models:
+                raise RuntimeError(
+                    f"Model '{model_name}' is permanently disabled due to a previous fatal error "
+                    f"(model not found / quota exceeded)."
+                )
+
+            now = time.monotonic()
+            provider_remaining = 0.0
+            model_remaining = 0.0
+
+            if provider in cls._temporarily_disabled_providers:
+                provider_remaining = cls._temporarily_disabled_providers[provider] - now
+                if provider_remaining <= 0:
+                    del cls._temporarily_disabled_providers[provider]
+                    provider_remaining = 0.0
+
+            if model_name in cls._temporarily_disabled_models:
+                model_remaining = cls._temporarily_disabled_models[model_name] - now
+                if model_remaining <= 0:
+                    del cls._temporarily_disabled_models[model_name]
+                    model_remaining = 0.0
+
+            remaining = max(provider_remaining, model_remaining)
+            if remaining <= 0:
+                return waited
+
+            logger.warning(
+                "Cooldown active for provider='%s', model='%s'. Waiting %.1fs before retry.",
+                provider,
+                model_name,
+                remaining,
+            )
+            time.sleep(remaining)
+            waited += remaining
+
+    @staticmethod
+    def _is_transient_error(error: Exception) -> bool:
+        """Best-effort classifier for retryable transient API errors."""
+        error_str = str(error).lower()
+
+        if any(pat in error_str for pat in _PERMANENT_ERROR_PATTERNS):
+            return False
+
+        if any(pat in error_str for pat in _RESOURCE_EXHAUSTED_PATTERNS):
+            return True
+
+        return any(pat in error_str for pat in _TRANSIENT_ERROR_PATTERNS)
+
+    @classmethod
     def _handle_api_error(cls, provider: str, model_name: str, error: Exception) -> None:
         """Classify an API error and update the provider's availability state."""
         error_str = str(error).lower()
@@ -303,23 +383,45 @@ class UnifiedLLMClient:
     # ------------------------------------------------------------------
 
     def _call_internal(self, messages, temperature=0.7, tools=None) -> LLMResponse:
-        """Route to the appropriate provider, check availability, and track usage."""
+        """Route to the appropriate provider, wait through cooldowns, and track usage."""
         provider = self._get_provider()
-        self._check_provider_available(provider, self.model_name)
+        retries = 0
 
-        model_lower = self.model_name.lower()
-        try:
-            if "longcat" in model_lower:
-                result = self._call_longcat(messages, temperature, tools)
-            elif "gemini" in model_lower:
-                result = self._call_gemini_vertex(messages, temperature, tools)
-            elif "deepseek" in model_lower:
-                result = self._call_deepseek_direct(messages, temperature, tools)
-            else:
-                result = self._call_vectorengine(messages, temperature, tools)
-        except Exception as exc:
-            self._handle_api_error(provider, self.model_name, exc)
-            raise
+        while True:
+            self._wait_until_available(provider, self.model_name)
+
+            model_lower = self.model_name.lower()
+            try:
+                if "longcat" in model_lower:
+                    result = self._call_longcat(messages, temperature, tools)
+                elif "gemini" in model_lower:
+                    result = self._call_gemini_vertex(messages, temperature, tools)
+                elif "deepseek" in model_lower:
+                    result = self._call_deepseek_direct(messages, temperature, tools)
+                else:
+                    result = self._call_vectorengine(messages, temperature, tools)
+                break
+            except Exception as exc:
+                self._handle_api_error(provider, self.model_name, exc)
+
+                if not self._is_transient_error(exc):
+                    raise
+
+                retries += 1
+                if retries > _MAX_TRANSIENT_RETRIES:
+                    raise RuntimeError(
+                        f"Exceeded transient retry budget ({_MAX_TRANSIENT_RETRIES}) for "
+                        f"provider='{provider}', model='{self.model_name}'. Last error: {exc}"
+                    ) from exc
+
+                logger.warning(
+                    "Transient API error on provider='%s', model='%s' (retry %d/%d): %s",
+                    provider,
+                    self.model_name,
+                    retries,
+                    _MAX_TRANSIENT_RETRIES,
+                    exc,
+                )
 
         self.last_usage = result.usage
         return result

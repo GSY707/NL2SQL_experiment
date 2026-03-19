@@ -110,6 +110,8 @@ def run_single_experiment(
     model: str,
     strategy: str,
     n_samples: int,
+    difficulties: list[str] | None,
+    resume: bool,
     provider_semaphores: dict[str, threading.Semaphore],
 ) -> dict:
     """Run a single experiment with provider-level concurrency control."""
@@ -127,15 +129,22 @@ def run_single_experiment(
     try:
         logger.info(f"[START] {exp_id}")
 
+        if not resume:
+            log_path = runner.log_writer.get_log_path(dataset, strategy, model)
+            if os.path.exists(log_path):
+                os.remove(log_path)
+                logger.info(f"[RESET] Removed existing log for clean rerun: {log_path}")
+
         exp_config = ExperimentConfig(
             dataset=dataset,
             strategy=strategy,
             model=model,
             n_per_difficulty=n_samples,
+            difficulties=difficulties,
             seed=SEED,
             max_retries=3,
             timeout_per_sample=120,
-            resume=True,
+            resume=resume,
             auto_evaluate=True,
         )
 
@@ -353,9 +362,19 @@ def generate_report(results: list[dict], output_path: str, strategies: list[str]
     logger.info(f"Report saved to {output_path}")
     logger.info(f"Raw results saved to {json_path}")
 
-    # Print summary to console
+    # Print concise summary to console
+    total_exp = len(results)
+    ok_exp = sum(1 for r in results if r.get("status") in {"completed", "partial", "skipped"})
+    failed_exp = sum(1 for r in results if r.get("status") in {"failed", "error"})
+    total_completed_samples = sum(int(r.get("completed", 0)) for r in results)
+    total_failed_samples = sum(int(r.get("failed", 0)) for r in results)
+
     print("\n" + "=" * 60)
-    print(report_content)
+    print("Batch report generated")
+    print(f"Experiments: {total_exp} (ok={ok_exp}, failed={failed_exp})")
+    print(f"Samples: completed={total_completed_samples}, failed={total_failed_samples}")
+    print(f"Markdown report: {output_path}")
+    print(f"Raw JSON: {json_path}")
     print("=" * 60)
 
 
@@ -371,15 +390,43 @@ def main():
                         help="Models to test")
     parser.add_argument("--strategies", nargs="+", default=STRATEGIES,
                         help=f"Strategies to test (default: {' '.join(STRATEGIES)})")
+    parser.add_argument("--difficulties", nargs="+", default=None,
+                        help="Filter by difficulties (e.g., easy medium hard)")
     parser.add_argument("--max-workers", type=int, default=None,
                         help="Max total parallel workers (default: auto)")
     parser.add_argument("--batch", action="store_true",
                         help="High-concurrency mode for bulk testing (not Vertex/GCP batch prediction)")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume from existing per-day logs (default: rerun all samples)")
+    parser.add_argument("--verbose", action="store_true",
+                        help="Enable verbose module logs and per-sample progress output")
     args = parser.parse_args()
 
     datasets = args.datasets
     models = args.models
     strategies = args.strategies
+    difficulties = args.difficulties
+
+    if not args.verbose:
+        logging.getLogger().setLevel(logging.WARNING)
+        logger.setLevel(logging.INFO)
+        os.environ["NL2SQL_PROGRESS_SILENT"] = "1"
+        os.environ.setdefault("NL2SQL_PROGRESS_INTERVAL_SEC", "2")
+        for noisy_logger in [
+            "src.runner.experiment_runner",
+            "src.runner.progress_tracker",
+            "src.data_loader",
+            "src.evaluator",
+            "src.strategies",
+            "google",
+            "google.genai",
+            "google_genai",
+            "httpx",
+            "httpcore",
+            "urllib3",
+            "vanna",
+        ]:
+            logging.getLogger(noisy_logger).setLevel(logging.WARNING)
 
     # Determine per-provider concurrency
     if args.batch:
@@ -401,10 +448,13 @@ def main():
     print(f"Models:     {models}")
     print(f"Strategies: {strategies}")
     print(f"Samples per difficulty: {args.samples}")
+    print(f"Difficulties: {difficulties if difficulties else 'all'}")
     print(f"Total experiments: {total_experiments}")
     print(f"Per-provider concurrency: {provider_limits}")
     print(f"Max workers: {max_workers}")
     print(f"Batch mode: {'ON' if args.batch else 'OFF'}")
+    print(f"Resume mode: {'ON' if args.resume else 'OFF (force rerun)'}")
+    print(f"Console verbosity: {'VERBOSE' if args.verbose else 'COMPACT'}")
     if args.batch:
         print("Note: --batch only increases parallelism. Use src.scripts.run_vertex_batch_submit for true Vertex batch jobs.")
     print()
@@ -414,7 +464,8 @@ def main():
             for strat in strategies:
                 for model in models:
                     provider = get_provider(model)
-                    print(f"  [PLAN] {ds} / {strat} / {model} (provider: {provider})")
+                    diff_text = difficulties if difficulties else "all"
+                    print(f"  [PLAN] {ds} / {strat} / {model} (provider: {provider}, difficulties: {diff_text})")
         print(f"\n(Dry run — no experiments executed)")
         return
 
@@ -442,13 +493,26 @@ def main():
             future = executor.submit(
                 run_single_experiment,
                 runner, dataset, model, strat, args.samples,
+                difficulties,
+                args.resume,
                 provider_semaphores,
             )
             futures[future] = (dataset, strat, model)
 
+        finished = 0
         for future in as_completed(futures):
             result = future.result()
             all_results.append(result)
+            finished += 1
+
+            dataset, strat, model = futures[future]
+            acc = result.get("execution_accuracy")
+            acc_text = f"{acc:.2%}" if acc is not None else "N/A"
+            print(
+                f"[{finished}/{total_experiments}] {dataset}/{strat}/{model} "
+                f"-> {result.get('status', 'unknown')} "
+                f"(completed={result.get('completed', 0)}, failed={result.get('failed', 0)}, acc={acc_text})"
+            )
 
     total_elapsed = time.time() - total_start
     print(f"\n=== All experiments complete in {total_elapsed:.1f}s ===")

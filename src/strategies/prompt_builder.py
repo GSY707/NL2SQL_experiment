@@ -344,30 +344,31 @@ Review the query:"""
         Returns:
             Tuple of (system_prompt, user_prompt)
         """
-        system_prompt = """You are a SQL expert with access to tools. Your goal is to generate a correct SQL query for the given question.
+        system_prompt = """You are an NL2SQL agent for SQLite.
+    Return JSON only.
 
-Available Tools:
-1. execute_sql(query): Execute a SQL query and see the result or error
-2. inspect_values(table, column, value): Check if a specific value exists in a table column
+    Tools:
+    1) execute_sql(query)
+    2) inspect_values(table, column, value)
 
-When you need to use a tool, respond ONLY with a JSON object in this exact format:
-{"tool": "execute_sql", "arguments": {"query": "SELECT ..."}}
-or
-{"tool": "inspect_values", "arguments": {"table": "table_name", "column": "col_name", "value": "search_value"}}
+    Tool-call format:
+    {"tool":"execute_sql","arguments":{"query":"SELECT ..."}}
+    {"tool":"inspect_values","arguments":{"table":"t","column":"c","value":"v"}}
 
-When you have the final answer, respond with:
-{"tool": "final_answer", "arguments": {"sql": "SELECT ..."}}
+    Final format:
+    {"tool":"final_answer","arguments":{"sql":"SELECT ..."}}
 
-Think step by step. Verify your query using execute_sql before submitting."""
+    Rules:
+    1) Output exactly one JSON object each turn.
+    2) Do not output explanations, markdown, or chain-of-thought.
+    3) Use tools only when needed; finalize as soon as SQL is reliable."""
 
         user_prompt = f"""Database: {db_id}
+    Schema:
+    {schema}
+    Question: {question}
 
-Schema:
-{schema}
-
-Question: {question}
-
-Generate the correct SQL query. Use tools as needed."""
+    Reply with your next JSON action."""
 
         return system_prompt, user_prompt
 
@@ -382,10 +383,11 @@ Generate the correct SQL query. Use tools as needed."""
         Returns:
             Tool result message string
         """
-        return f"""Tool: {tool_name}
-Result: {tool_result}
-
-Continue reasoning and use another tool or provide the final_answer."""
+        return (
+            f"TOOL_RESULT {tool_name}\n"
+            f"{tool_result}\n"
+            "Return one JSON object: a tool call or final_answer."
+        )
 
     # ------------------------------------------------------------------
     # Multi-role agent strategy prompts

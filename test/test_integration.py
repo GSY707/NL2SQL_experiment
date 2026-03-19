@@ -5,7 +5,10 @@ Integration tests for the complete NL2SQL experiment framework.
 import pytest
 import tempfile
 import os
+import json
+import yaml
 from pathlib import Path
+from types import SimpleNamespace
 from src.data_loader.models import ColumnInfo, TableInfo, SchemaInfo, Sample
 from src.data_loader.schema_serializer import SchemaSerializer
 from src.strategies.models import StrategyResult, StrategyMetrics
@@ -170,6 +173,80 @@ class TestEndToEndWorkflow:
             # CREATE TABLE format should mention foreign keys
             if fmt == "create_table":
                 assert "FOREIGN KEY" in schema_str or "REFERENCES" in schema_str
+
+    def test_runner_log_includes_intermediate_outputs(self, monkeypatch, tmp_path):
+        """Runner should persist intermediate outputs for fallback observability."""
+        from src.runner.experiment_runner import ExperimentRunner
+        from src.runner.config import ExperimentConfig
+
+        config_path = tmp_path / "config.yaml"
+        path_config_path = tmp_path / "path.yaml"
+
+        config_path.write_text(
+            yaml.safe_dump({"logging": {"root": str(tmp_path / "log")}}),
+            encoding="utf-8",
+        )
+        path_config_path.write_text(
+            yaml.safe_dump({"data": {"spider": {}}}),
+            encoding="utf-8",
+        )
+
+        sample = self.samples[0]
+        bundle = SimpleNamespace(samples=[sample])
+        monkeypatch.setattr(
+            "src.runner.experiment_runner.DataLoaderFactory.load_dataset",
+            lambda *args, **kwargs: bundle,
+        )
+
+        class FakeStrategy:
+            @staticmethod
+            def execute(_sample, _llm_client, _config):
+                return StrategyResult(
+                    sample_id=sample.sample_id,
+                    predicted_sql="SELECT 1",
+                    status="success",
+                    metrics=StrategyMetrics(api_calls=1),
+                    intermediate_outputs={
+                        "vanna_used": False,
+                        "fallback": True,
+                        "fallback_reason": "vanna_unavailable",
+                    },
+                )
+
+        monkeypatch.setattr(
+            "src.runner.experiment_runner.StrategyFactory.create_strategy",
+            lambda *args, **kwargs: FakeStrategy(),
+        )
+
+        class FakeLLM:
+            def __init__(self):
+                self.conversation_log = ["sys: prompt", "user: question", "LLM: SELECT 1"]
+
+            def reset_conversation_log(self):
+                self.conversation_log = []
+
+        monkeypatch.setattr(
+            "src.runner.experiment_runner.ExperimentRunner._create_llm_client",
+            lambda *_args, **_kwargs: FakeLLM(),
+        )
+
+        runner = ExperimentRunner(str(config_path), str(path_config_path))
+        summary = runner.run(
+            ExperimentConfig(
+                dataset="spider",
+                strategy="framework_vanna",
+                model="deepseek-v3.2",
+                resume=False,
+                auto_evaluate=False,
+            )
+        )
+
+        with open(summary["log_path"], "r", encoding="utf-8") as f:
+            record = json.loads(f.readline())
+
+        assert record["output"]["final_answer_sql"] == "SELECT 1"
+        assert record["output"]["intermediate_outputs"]["vanna_used"] is False
+        assert record["output"]["intermediate_outputs"]["fallback_reason"] == "vanna_unavailable"
 
 
 class TestErrorHandling:

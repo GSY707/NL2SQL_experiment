@@ -41,10 +41,14 @@ class AgentStrategy(BaseStrategyExecutor):
         metrics: StrategyMetrics,
     ) -> tuple[str | None, dict[str, Any]]:
         """Execute agent strategy with tool-use loop."""
+        agent_cfg: dict[str, Any] = strategy_config.get("strategies", {}).get("agent_heuristic", {})
         max_steps: int = (
             strategy_config.get("agent", {}).get("max_steps")
+            or agent_cfg.get("max_steps")
             or strategy_config.get("strategies", {}).get("agent", {}).get("max_steps", 8)
         )
+        tool_result_max_chars = int(agent_cfg.get("tool_result_max_chars", 480))
+        canonical_tool_echo = bool(agent_cfg.get("canonical_tool_echo", True))
 
         schema_text = self._serialize_schema(sample, sample.question)
 
@@ -66,10 +70,16 @@ class AgentStrategy(BaseStrategyExecutor):
         for step in range(max_steps):
             # Call LLM with current conversation
             response_text = self._call_llm_messages(llm_client, messages, metrics)
-            messages.append({"role": "assistant", "content": response_text})
 
             # Try to parse tool call from response
             tool_call = self._parse_tool_call(response_text)
+
+            # Keep assistant history compact to reduce next-turn prompt tokens.
+            if tool_call is not None and canonical_tool_echo:
+                assistant_msg = self._canonicalize_tool_call(tool_call)
+            else:
+                assistant_msg = response_text
+            messages.append({"role": "assistant", "content": assistant_msg})
 
             if tool_call is None:
                 # LLM returned free text — check if it looks like SQL
@@ -83,7 +93,7 @@ class AgentStrategy(BaseStrategyExecutor):
                     steps.append({"step": step + 1, "type": "fallback_sql", "sql": final_sql})
                     break
                 # Cannot interpret; add hint and continue
-                hint = "Please respond with a JSON tool call or a final_answer."
+                hint = "Return one JSON object: tool call or final_answer."
                 messages.append({"role": "user", "content": hint})
                 steps.append({"step": step + 1, "type": "unrecognized", "response": response_text})
                 continue
@@ -135,7 +145,8 @@ class AgentStrategy(BaseStrategyExecutor):
                 steps.append({"step": step + 1, "type": "unknown_tool", "tool": tool_name})
 
             # Feed tool result back to the LLM
-            tool_msg = PromptBuilder.build_agent_tool_result_prompt(tool_name, tool_result)
+            tool_result_for_llm = self._truncate_for_llm(tool_result, tool_result_max_chars)
+            tool_msg = PromptBuilder.build_agent_tool_result_prompt(tool_name, tool_result_for_llm)
             messages.append({"role": "user", "content": tool_msg})
 
         else:
@@ -213,6 +224,26 @@ class AgentStrategy(BaseStrategyExecutor):
                 pass
 
         return None
+
+    @staticmethod
+    def _truncate_for_llm(text: str, max_chars: int) -> str:
+        """Truncate long tool output before sending it back to the model."""
+        if max_chars <= 0 or len(text) <= max_chars:
+            return text
+        suffix = f"\n...[truncated {len(text) - max_chars} chars]"
+        return text[:max_chars] + suffix
+
+    @staticmethod
+    def _canonicalize_tool_call(tool_call: dict[str, Any]) -> str:
+        """Normalize tool call JSON to a compact canonical representation."""
+        arguments = tool_call.get("arguments", {})
+        if not isinstance(arguments, dict):
+            arguments = {}
+        payload = {
+            "tool": str(tool_call.get("tool", "")),
+            "arguments": arguments,
+        }
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     @staticmethod
     def _extract_outermost_json(text: str) -> str | None:

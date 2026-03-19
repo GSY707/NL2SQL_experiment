@@ -238,6 +238,7 @@ class TestPromptBuilder:
         assert "execute_sql" in system_prompt
         assert "inspect_values" in system_prompt
         assert "final_answer" in system_prompt
+        assert "JSON" in system_prompt
         assert "How many users are there?" in user_prompt
 
     def test_build_agent_tool_result_prompt(self):
@@ -248,6 +249,7 @@ class TestPromptBuilder:
         )
         assert "execute_sql" in result
         assert "count" in result
+        assert "JSON object" in result
 
     def test_build_fewshot_pro_case_generation_prompt(self):
         """Test few-shot pro case generation prompt."""
@@ -434,6 +436,23 @@ class TestAgentToolCallParser:
         result = self.agent._parse_tool_call(response)
         assert result is None
 
+    def test_truncate_for_llm(self):
+        """Truncate long tool output to bounded context for the model."""
+        text = "abcdefghij"
+        result = self.agent._truncate_for_llm(text, max_chars=6)
+        assert result.startswith("abcdef")
+        assert "truncated" in result
+
+    def test_canonicalize_tool_call(self):
+        """Compact canonical tool call JSON should be deterministic."""
+        payload = {
+            "tool": "execute_sql",
+            "arguments": {"query": "SELECT 1"},
+            "extra": "ignored",
+        }
+        result = self.agent._canonicalize_tool_call(payload)
+        assert result == '{"tool":"execute_sql","arguments":{"query":"SELECT 1"}}'
+
 
 class TestWorkflowStrategyHelpers:
     """Test WorkflowStrategy helper methods."""
@@ -533,6 +552,96 @@ class TestStrategyFactory:
         from src.strategies.factory import StrategyFactory
         with pytest.raises(ValueError):
             StrategyFactory.create_strategy("nonexistent_strategy", {})
+
+
+class TestVannaStrategyObservability:
+    """Test Vanna strategy fallback observability and token accounting."""
+
+    @staticmethod
+    def _make_sample():
+        schema = SchemaInfo(
+            db_id="test_db",
+            tables=[
+                TableInfo(
+                    "users",
+                    [
+                        ColumnInfo("id", "number", True),
+                        ColumnInfo("name", "text", False),
+                    ],
+                )
+            ],
+            foreign_keys=[],
+        )
+        return Sample(
+            dataset="spider",
+            sample_id="vanna_test_001",
+            db_id="test_db",
+            question="How many users are there?",
+            gold_sql="SELECT COUNT(*) FROM users",
+            schema=schema,
+            db_path=":memory:",
+        )
+
+    def test_vanna_success_collects_last_usage(self):
+        from src.strategies.vanna_strategy import VannaStrategy
+
+        class FakeVanna:
+            @staticmethod
+            def generate_sql(_question: str) -> str:
+                return "SELECT COUNT(*) FROM users"
+
+        class FakeUsage:
+            prompt_tokens = 123
+            completion_tokens = 45
+
+        class FakeLLM:
+            last_usage = FakeUsage()
+
+        strategy = VannaStrategy(config={})
+        strategy._vanna_available = True
+        strategy._get_or_create_vanna = lambda sample, llm: FakeVanna()
+
+        sample = self._make_sample()
+        metrics = StrategyMetrics()
+        sql, intermediate = strategy._execute_strategy(sample, FakeLLM(), {}, metrics)
+
+        assert sql is not None
+        assert intermediate["vanna_used"] is True
+        assert intermediate["fallback"] is False
+        assert metrics.api_calls == 1
+        assert metrics.total_input_tokens == 123
+        assert metrics.total_output_tokens == 45
+
+    def test_vanna_fallback_records_reason(self):
+        from src.strategies.vanna_strategy import VannaStrategy
+
+        class FakeResponse:
+            text = "SELECT COUNT(*) FROM users"
+
+            class usage:
+                prompt_tokens = 20
+                completion_tokens = 5
+
+        class FakeLLM:
+            @staticmethod
+            def generate(system_prompt: str, user_prompt: str):
+                assert "Schema:" in user_prompt
+                return FakeResponse()
+
+        strategy = VannaStrategy(config={})
+        strategy._vanna_available = False
+
+        sample = self._make_sample()
+        metrics = StrategyMetrics()
+        sql, intermediate = strategy._execute_strategy(sample, FakeLLM(), {}, metrics)
+
+        assert sql is not None
+        assert intermediate["vanna_used"] is False
+        assert intermediate["fallback"] is True
+        assert intermediate["fallback_reason"] == "vanna_unavailable"
+        assert metrics.api_calls == 1
+        assert metrics.total_input_tokens == 20
+        assert metrics.total_output_tokens == 5
 
 
 class TestMultiRoleAgentHelpers:
