@@ -1,0 +1,46 @@
+结论：你现在看到的“Spider 没有按难度区分”，主因不是项目完全没设计这件事，而是 Spider 的难度计算在实现里实际上失效了；失效后又被静默吞掉，所以最后所有 Spider 样本的 difficulty 都是 None。另一个次要原因是实验日志并没有把 difficulty 落盘，所以直接看日志时也会更像“根本没区分”。
+
+Spider 原始数据本身不带 difficulty，需要后算
+dev.json:1 开头字段只有 db_id、query、question、sql 等，没有 difficulty。
+设计文档也明确写了这一点，并说明应该在加载阶段调用 eval_hardness 计算难度：数据加载器L2详细设计.md:54-57
+
+项目确实打算支持难度，但 Spider 的实现调用错了官方函数
+Sample 结构里本来就预留了 difficulty 字段：models.py:45
+SpiderLoader 也确实在尝试计算 difficulty：spider_loader.py:101-103
+但它调用的是 get_schema(db_id, tables_path)，见：spider_loader.py:101
+而官方 Spider 解析器里的函数签名是 get_schema(db)，只接受一个数据库路径参数，见：process_sql.py:79
+这两个地方对不上，意味着这里会抛异常。
+
+异常被吞掉了，所以不会显式报错，只会把 difficulty 留空
+SpiderLoader 在计算失败后只做 debug 日志，然后把 difficulty 保持为 None：spider_loader.py:105
+这会导致表面上“一切正常”，但实际上难度一个都没算出来。
+
+我在当前工作区直接验证了这一点
+我实际加载了当前仓库的 Spider 数据，结果是：
+
+total = 1034
+
+difficulty_counts = [(None, 1034)]
+
+non_none = 0
+
+first5 = [None, None, None, None, None]
+
+也就是说，这个仓库当前加载出来的 1034 条 Spider 样本，difficulty 全部都是 None。
+
+评估与展示层只会在 difficulty 有值时才分组，所以 Spider 最终不会出现按难度统计
+评估器只有在 sample.difficulty 有值时才会进入 difficulty 分组：evaluator.py:154-157
+运行器也只有在 by_difficulty 非空时才打印 By Difficulty：experiment_runner.py:244-245
+我还对现有 Spider 日志跑了 evaluate-only，输出里只有 Total Samples、Evaluated、Execution Accuracy，没有 By Difficulty 段，这和上面的 None 结果一致。
+
+你如果直接看实验日志，会更容易误以为“项目没做难度”
+设计文档要求实验日志带 difficulty 字段：实验日志格式设计.md:39 和 实验日志格式设计.md:135
+但实际写入日志的 record 结构里没有 difficulty：experiment_runner.py:137-159
+所以即使难度以后算对了，直接看现有 JSONL 实验日志，也仍然不像“按难度管理过”。
+
+这不是报告层完全不支持按难度
+报告脚本本身会输出按难度表；例如现有 BIRD 报告里就有“按难度”区块：e2e_test_report_20260319_194146.md:19-25
+所以问题更具体地落在 Spider 的 difficulty 没算出来，而不是整个项目都没有难度分层能力。
+
+归纳成一句话：
+Spider 官方难度在这个项目里不是“没设计”，而是“设计了要后算，但后算那步因为函数调用参数错误而始终失败；失败又被吞掉；日志也没保存 difficulty”，所以你最终看到的就是“本项目没有区分难度”。

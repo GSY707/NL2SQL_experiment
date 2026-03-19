@@ -74,6 +74,7 @@ class SpiderLoader(BaseDataLoader):
             ps_spec.loader.exec_module(ps_module)
             get_schema = ps_module.get_schema
             get_sql = ps_module.get_sql
+            Schema = ps_module.Schema
             
             evaluator = SpiderEvaluator()
             has_evaluator = True
@@ -96,13 +97,18 @@ class SpiderLoader(BaseDataLoader):
             difficulty = None
             if has_evaluator:
                 try:
-                    # Get schema object for difficulty calculation
-                    tables_path = self.paths.get("tables")
-                    schema_obj = get_schema(db_id, tables_path)
+                    # Build path to the SQLite database file
+                    db_sqlite_path = os.path.join(
+                        self.paths["database"],
+                        db_id,
+                        f"{db_id}.sqlite"
+                    )
+                    schema_dict = get_schema(db_sqlite_path)
+                    schema_obj = Schema(schema_dict)
                     sql_dict = get_sql(schema_obj, gold_sql)
                     difficulty = evaluator.eval_hardness(sql_dict)
                 except Exception as e:
-                    logger.debug(f"Failed to calculate difficulty for {db_id}: {e}")
+                    logger.warning(f"Failed to calculate difficulty for {db_id}: {e}")
                     difficulty = None
             
             # Construct database path
