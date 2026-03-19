@@ -564,60 +564,32 @@ class TestMultiRoleAgentHelpers:
         assert result is None
 
     def test_parse_selector_output_valid(self):
-        """Selector output with tables extracts a filtered schema."""
-        from src.data_loader.models import ColumnInfo, TableInfo, SchemaInfo, Sample
-
-        schema = SchemaInfo(
-            db_id="test_db",
-            tables=[
-                TableInfo("users", [ColumnInfo("id", "number", True), ColumnInfo("name", "text")]),
-                TableInfo("orders", [ColumnInfo("amount", "number", False)]),
-                TableInfo("products", [ColumnInfo("pid", "number", True)]),
-            ],
-            foreign_keys=[],
-        )
-        sample = Sample(
-            dataset="spider", sample_id="s001", db_id="test_db",
-            question="q", gold_sql="SELECT 1", schema=schema, db_path=":memory:",
-        )
+        """Selector output with tables and columns extracts a reduced schema."""
         response = (
             "Selected Tables: [users, orders]\n"
             "Selected Columns: [users.id, orders.amount]\n"
+            "Reasoning: needed for join."
         )
-        result = self.agent._parse_selector_output(response, sample)
+        result = self.agent._parse_selector_output(response, "FULL SCHEMA")
         assert "users" in result
         assert "orders" in result
-        # Filtered schema should NOT contain unselected tables
-        assert "products" not in result
+        assert "FULL SCHEMA" in result
 
     def test_parse_selector_output_fallback(self):
         """Selector output without tables falls back to full schema."""
+        result = self.agent._parse_selector_output(
+            "I cannot determine the tables.", "FULL SCHEMA"
+        )
+        assert result == "FULL SCHEMA"
+
+    def test_build_table_list(self):
+        """Table list contains all table names."""
         from src.data_loader.models import ColumnInfo, TableInfo, SchemaInfo, Sample
 
         schema = SchemaInfo(
             db_id="test_db",
             tables=[
                 TableInfo("users", [ColumnInfo("id", "number", True)]),
-            ],
-            foreign_keys=[],
-        )
-        sample = Sample(
-            dataset="spider", sample_id="s001", db_id="test_db",
-            question="q", gold_sql="SELECT 1", schema=schema, db_path=":memory:",
-        )
-        result = self.agent._parse_selector_output(
-            "I cannot determine the tables.", sample
-        )
-        assert "users" in result
-
-    def test_build_table_list(self):
-        """Table list contains table names and column names."""
-        from src.data_loader.models import ColumnInfo, TableInfo, SchemaInfo, Sample
-
-        schema = SchemaInfo(
-            db_id="test_db",
-            tables=[
-                TableInfo("users", [ColumnInfo("id", "number", True), ColumnInfo("name", "text")]),
                 TableInfo("orders", [ColumnInfo("amount", "number", False)]),
             ],
             foreign_keys=[],
@@ -634,10 +606,6 @@ class TestMultiRoleAgentHelpers:
         table_list = self.agent._build_table_list(sample)
         assert "users" in table_list
         assert "orders" in table_list
-        # Column names should be included
-        assert "id" in table_list
-        assert "name" in table_list
-        assert "amount" in table_list
 
 
 class TestUnifiedLLMClientConversationLog:

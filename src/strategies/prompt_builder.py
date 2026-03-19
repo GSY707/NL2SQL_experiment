@@ -382,7 +382,10 @@ Generate the correct SQL query. Use tools as needed."""
         Returns:
             Tool result message string
         """
-        return f"Tool: {tool_name}\nResult: {tool_result}\n\nNext: JSON tool call or final_answer."
+        return f"""Tool: {tool_name}
+Result: {tool_result}
+
+Continue reasoning and use another tool or provide the final_answer."""
 
     # ------------------------------------------------------------------
     # Multi-role agent strategy prompts
@@ -403,15 +406,22 @@ Generate the correct SQL query. Use tools as needed."""
         Returns:
             Tuple of (system_prompt, user_prompt)
         """
-        system_prompt = (
-            "Identify tables and columns needed to answer the question. "
-            "Do NOT write SQL.\n\n"
-            "Output format:\n"
-            "Selected Tables: [table1, table2, ...]\n"
-            "Selected Columns: [table1.col1, table2.col2, ...]"
-        )
+        system_prompt = """You are a senior DBA. Your role is to identify which tables and columns are needed to answer the question.
 
-        user_prompt = f"Database: {db_id}\nQuestion: {question}\n\nSchema:\n{table_list}\n\nSelect relevant tables and columns:"
+Do NOT generate SQL. Only identify the relevant schema elements.
+
+Output format (follow exactly):
+Selected Tables: [table1, table2, ...]
+Selected Columns: [table1.col1, table2.col2, ...]"""
+
+        user_prompt = f"""Database: {db_id}
+
+Question: {question}
+
+Database Tables:
+{table_list}
+
+Identify the relevant tables and columns:"""
 
         return system_prompt, user_prompt
 
@@ -429,16 +439,22 @@ Generate the correct SQL query. Use tools as needed."""
         Returns:
             Tuple of (system_prompt, user_prompt)
         """
-        system_prompt = (
-            "Decompose the question into a brief step-by-step SQL construction plan. "
-            "Do NOT write SQL. Be concise (1 line per step).\n\n"
-            "Format:\n"
-            "Step 1: ...\n"
-            "Step 2: ...\n"
-            "..."
-        )
+        system_prompt = """You are a SQL planning expert. Based on the selected schema, decompose the question into a step-by-step SQL construction plan.
 
-        user_prompt = f"Question: {question}\n\nSchema:\n{selected_schema}\n\nPlan:"
+Do NOT write the actual SQL yet. Focus on the LOGIC.
+
+Output format (Intermediate Representation):
+Step 1: [High-level operation, e.g., "Join table A and B on foreign key"]
+Step 2: [e.g., "Filter rows where column X = value Y"]
+Step 3: [e.g., "Aggregate by column Z and count"]
+..."""
+
+        user_prompt = f"""Question: {question}
+
+Selected Schema:
+{selected_schema}
+
+Decompose the question into a step-by-step plan:"""
 
         return system_prompt, user_prompt
 
@@ -457,15 +473,34 @@ Generate the correct SQL query. Use tools as needed."""
         Returns:
             Tuple of (system_prompt, user_prompt)
         """
-        system_prompt = """Write SQL based on the plan and verify it using tools. Respond ONLY with a JSON object, no explanation.
+        system_prompt = """You are a SQL code generator. Based on the plan from the Decomposer, write the actual SQL query and verify it.
 
-Tools (respond with JSON {"tool": "<name>", "arguments": {<args>}}):
-- execute_sql: {"query": "SQL"} — execute and verify
-- inspect_values: {"table": "t", "column": "c", "value": "v"} — check if a string literal exists in a WHERE clause
-- final_answer: {"sql": "SQL"} — submit final query
+Available Tools:
+1. inspect_values(table, column, value): Check if a value exists before using it in a WHERE clause
+2. execute_sql(query): Execute and verify the query
 
-Workflow: write SQL → execute → fix if errors → final_answer. Only use inspect_values for WHERE clause string literals."""
+When you need to use a tool, respond ONLY with a JSON object in this exact format:
+{"tool": "execute_sql", "arguments": {"query": "SELECT ..."}}
+or
+{"tool": "inspect_values", "arguments": {"table": "table_name", "column": "col_name", "value": "search_value"}}
 
-        user_prompt = f"Question: {question}\n\nSchema:\n{selected_schema}\n\nPlan:\n{plan}\n\nGenerate and verify the SQL:"
+When you have the final answer, respond with:
+{"tool": "final_answer", "arguments": {"sql": "SELECT ..."}}
+
+Workflow:
+1. Translate the plan into SQL
+2. Use inspect_values() for any string literals in WHERE clause (defensive check)
+3. Execute the SQL with execute_sql()
+4. If errors occur, debug and retry"""
+
+        user_prompt = f"""Question: {question}
+
+Selected Schema:
+{selected_schema}
+
+Plan:
+{plan}
+
+Generate and verify the SQL query:"""
 
         return system_prompt, user_prompt
