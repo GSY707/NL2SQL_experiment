@@ -57,15 +57,16 @@ logger = logging.getLogger(__name__)
 #   LongCat       | LongCat-Flash-Thinking-2601     | Reasoning mode
 #
 # Supported Strategies:
-#   Name             | Description
-#   ---------------- | ------------------------------------------
-#   baseline_direct  | Zero-shot direct generation
-#   baseline_fewshot | Fixed few-shot examples
-#   self_correction  | Iterative self-correction with exec feedback
-#   fewshot_pro      | 
-#   workflow         | Three-phase reasoning (analyze→generate→verify)
-#   agent            | Tool-using agent (execute_sql, inspect_values)
-#   vanna            | Vanna RAG framework integration
+#   Name                 | Description
+#   -------------------- | ------------------------------------------
+#   baseline_direct      | Zero-shot direct generation
+#   baseline_fewshot     | Fixed few-shot examples
+#   self_correction      | Iterative self-correction with exec feedback
+#   baseline_fewshot_pro | Dynamic few-shot example selection
+#   workflow             | Three-phase reasoning (analyze→generate→verify)
+#   agent_heuristic      | Tool-using agent (execute_sql, inspect_values)
+#   agent_multi_role     | Multi-role agent collaboration
+#   framework_vanna      | Vanna RAG framework integration
 #
 # ============================================================
 
