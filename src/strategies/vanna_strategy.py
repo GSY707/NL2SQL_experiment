@@ -55,6 +55,9 @@ class VannaStrategy(BaseStrategyExecutor):
         self._train_with_docs: bool = vanna_cfg.get("train_with_documentation", True)
         self._train_with_sql: bool = vanna_cfg.get("train_with_sql", True)
         self._max_sql_examples: int = vanna_cfg.get("max_sql_examples", 10)
+        self._n_results: int = vanna_cfg.get("n_results", 6)
+        self._max_prompt_tokens: int = vanna_cfg.get("max_prompt_tokens", 7000)
+        self._compact_prompt: bool = vanna_cfg.get("compact_prompt", True)
 
         # Per-database Vanna instances (db_id -> vanna_instance or None on failure)
         self._vanna_cache: dict[str, Any] = {}
@@ -75,25 +78,43 @@ class VannaStrategy(BaseStrategyExecutor):
         """Execute Vanna strategy."""
         if not self._vanna_available:
             # Graceful degradation to direct baseline
-            return self._fallback_direct(sample, llm_client, metrics)
+            return self._fallback_direct(
+                sample,
+                llm_client,
+                metrics,
+                fallback_reason="vanna_unavailable",
+            )
 
         vanna_instance = self._get_or_create_vanna(sample, llm_client)
         if vanna_instance is None:
-            return self._fallback_direct(sample, llm_client, metrics)
+            return self._fallback_direct(
+                sample,
+                llm_client,
+                metrics,
+                fallback_reason="vanna_init_failed",
+            )
 
         try:
             predicted_sql = vanna_instance.generate_sql(sample.question)
             predicted_sql = self.sql_extractor.extract(predicted_sql) or predicted_sql
 
             metrics.api_calls += 1
+            self._collect_last_usage(llm_client, metrics)
 
             return predicted_sql, {
                 "vanna_used": True,
+                "fallback": False,
                 "db_id": sample.db_id,
             }
         except Exception as exc:
             logger.warning(f"Vanna generate_sql failed for {sample.sample_id}: {exc}")
-            return self._fallback_direct(sample, llm_client, metrics)
+            return self._fallback_direct(
+                sample,
+                llm_client,
+                metrics,
+                fallback_reason="vanna_generate_failed",
+                fallback_error=str(exc),
+            )
 
     # ------------------------------------------------------------------
     # Vanna instance management
@@ -137,6 +158,7 @@ class VannaStrategy(BaseStrategyExecutor):
         # Use a per-database subdirectory inside the main ChromaDB path
         db_chromadb_path = os.path.join(self._chromadb_path, db_id)
         os.makedirs(db_chromadb_path, exist_ok=True)
+        compact_prompt = self._compact_prompt
 
         class _VannaInstance(ChromaDB_VectorStore, VannaBase):
             """Concrete Vanna class mixing ChromaDB storage with custom LLM."""
@@ -158,7 +180,70 @@ class VannaStrategy(BaseStrategyExecutor):
             def submit_prompt(self_, prompt: list[dict], **kwargs) -> str:  # noqa: N805
                 return self_._llm.call_chat(prompt, temperature=0.0)
 
-        return _VannaInstance({"path": db_chromadb_path})
+            def get_sql_prompt(  # noqa: N805
+                self_,
+                initial_prompt: str,
+                question: str,
+                question_sql_list: list,
+                ddl_list: list,
+                doc_list: list,
+                **kwargs,
+            ):
+                if not compact_prompt:
+                    return VannaBase.get_sql_prompt(
+                        self_,
+                        initial_prompt=initial_prompt,
+                        question=question,
+                        question_sql_list=question_sql_list,
+                        ddl_list=ddl_list,
+                        doc_list=doc_list,
+                        **kwargs,
+                    )
+
+                if initial_prompt is None:
+                    initial_prompt = (
+                        f"You are a {self_.dialect} expert. "
+                        f"Return exactly one executable {self_.dialect} query."
+                    )
+
+                initial_prompt = self_.add_ddl_to_prompt(
+                    initial_prompt,
+                    ddl_list,
+                    max_tokens=self_.max_tokens,
+                )
+
+                if self_.static_documentation:
+                    doc_list = [*doc_list, self_.static_documentation]
+
+                initial_prompt = self_.add_documentation_to_prompt(
+                    initial_prompt,
+                    doc_list,
+                    max_tokens=self_.max_tokens,
+                )
+
+                initial_prompt += (
+                    "Rules:\n"
+                    "1. Output SQL only, no markdown or explanation.\n"
+                    "2. Use only tables/columns from the provided context.\n"
+                    "3. Keep joins and filters semantically correct.\n"
+                )
+
+                message_log = [self_.system_message(initial_prompt)]
+                for example in question_sql_list:
+                    if example is not None and "question" in example and "sql" in example:
+                        message_log.append(self_.user_message(example["question"]))
+                        message_log.append(self_.assistant_message(example["sql"]))
+
+                message_log.append(self_.user_message(question))
+                return message_log
+
+        return _VannaInstance(
+            {
+                "path": db_chromadb_path,
+                "max_tokens": self._max_prompt_tokens,
+                "n_results": self._n_results,
+            }
+        )
 
     def _train_vanna(self, vanna_instance: Any, sample: Sample) -> None:
         """Train Vanna instance with DDL and documentation from a sample's schema."""
@@ -190,7 +275,12 @@ class VannaStrategy(BaseStrategyExecutor):
     # ------------------------------------------------------------------
 
     def _fallback_direct(
-        self, sample: Sample, llm_client: Any, metrics: StrategyMetrics
+        self,
+        sample: Sample,
+        llm_client: Any,
+        metrics: StrategyMetrics,
+        fallback_reason: str,
+        fallback_error: str | None = None,
     ) -> tuple[str | None, dict[str, Any]]:
         """Fall back to direct baseline generation."""
         schema_text = self._serialize_schema(sample, sample.question)
@@ -204,6 +294,17 @@ class VannaStrategy(BaseStrategyExecutor):
         return predicted_sql, {
             "vanna_used": False,
             "fallback": True,
+            "fallback_reason": fallback_reason,
+            "fallback_error": fallback_error,
             "schema_text": schema_text,
             "response": response,
         }
+
+    def _collect_last_usage(self, llm_client: Any, metrics: StrategyMetrics) -> None:
+        """Accumulate token usage from llm_client.call_chat-based invocations."""
+        usage = getattr(llm_client, "last_usage", None)
+        if usage is None:
+            return
+
+        metrics.total_input_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
+        metrics.total_output_tokens += int(getattr(usage, "completion_tokens", 0) or 0)

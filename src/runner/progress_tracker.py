@@ -6,6 +6,7 @@ Tracks and displays experiment progress.
 
 import time
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,9 @@ class ProgressTracker:
         self.failed = 0
         self.skipped = 0
         self.start_time = time.time()
+        self.silent = os.environ.get("NL2SQL_PROGRESS_SILENT", "0") == "1"
+        self.print_interval_sec = float(os.environ.get("NL2SQL_PROGRESS_INTERVAL_SEC", "2"))
+        self._last_print_ts = 0.0
     
     def update(self, sample_id: str, status: str):
         """
@@ -48,6 +52,17 @@ class ProgressTracker:
         rate = self.completed / elapsed if elapsed > 0 else 0
         remaining_count = self.total - self.completed - self.failed - self.skipped
         remaining = remaining_count / rate if rate > 0 else 0
+
+        if self.silent:
+            return
+
+        now = time.time()
+        processed = self.completed + self.failed + self.skipped
+        is_last = processed >= self.total
+        if (not is_last) and (now - self._last_print_ts < self.print_interval_sec):
+            return
+
+        self._last_print_ts = now
         
         # Print progress
         print(
@@ -55,7 +70,7 @@ class ProgressTracker:
             f"Success: {self.completed}, Failed: {self.failed}, Skipped: {self.skipped} "
             f"| {rate:.2f} samples/s "
             f"| ETA: {remaining/60:.1f} min",
-            end="\r"
+            end="\n" if is_last else "\r"
         )
     
     def get_summary(self) -> dict:
