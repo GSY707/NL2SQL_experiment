@@ -88,14 +88,14 @@ SQL: {example['sql']}
 
 """
         
-        user_prompt = f"""Here are some example question-SQL pairs:
-
-{examples_text}Now, solve this new question:
-
-Database: {db_id}
+        user_prompt = f"""Database: {db_id}
 
 Schema:
 {schema}
+
+Here are some example question-SQL pairs:
+
+{examples_text}Now, solve this new question:
 
 Question: {question}
 
@@ -130,10 +130,7 @@ SQL Query:"""
             "revealing the exact answer."
         )
 
-        user_prompt = f"""Question: {question}
-Correct SQL: {gold_sql}
-
-Your task:
+        user_prompt = f"""Your task:
 1. Analyze the logic behind this SQL query
 2. Replace specific table/column names and values with placeholders (e.g., "TableA", "ColumnX", "ValueY")
 3. Output a step-by-step logical chain that guides students to construct a similar query
@@ -143,7 +140,10 @@ Step 1: [Logical step 1]
 Step 2: [Logical step 2]
 ...
 
-Do NOT reveal the exact table names, column names, or SQL syntax from the correct answer."""
+Do NOT reveal the exact table names, column names, or SQL syntax from the correct answer.
+
+Question: {question}
+Correct SQL: {gold_sql}"""
 
         return system_prompt, user_prompt
 
@@ -183,15 +183,13 @@ Do NOT reveal the exact table names, column names, or SQL syntax from the correc
                 "Do NOT include any explanation after the SQL."
             )
 
-        user_prompt = f"""Reference Case (for logical guidance only):
-{logic_chain}
-
-Your Task:
-
-Database: {db_id}
+        user_prompt = f"""Database: {db_id}
 
 Schema:
 {schema}
+
+Reference Case (for logical guidance only):
+{logic_chain}
 
 Question: {question}
 
@@ -230,13 +228,13 @@ Generate the SQL query:"""
 Schema:
 {schema}
 
-Question: {question}
-
 Your previous SQL:
 {previous_sql}
 
 Error message:
 {error_message}
+
+Question: {question}
 
 Generate the corrected SQL query:"""
         
@@ -289,10 +287,10 @@ Identify the relevant tables and columns:"""
         """
         system_prompt = """Generate a SQLite query to answer the question using the provided schema. Output ONLY the SQL, no explanation."""
 
-        user_prompt = f"""Question: {question}
-
-Relevant Schema:
+        user_prompt = f"""Relevant Schema:
 {selected_schema}
+
+Question: {question}
 
 Generate the SQL query:"""
 
@@ -316,13 +314,13 @@ Output format (follow exactly):
 Status: [CORRECT / INCORRECT]
 Corrected SQL: [If incorrect, provide the corrected query; if correct, repeat the original]"""
 
-        user_prompt = f"""Question: {question}
-
-Schema:
+        user_prompt = f"""Schema:
 {selected_schema}
 
 Generated SQL:
 {generated_sql}
+
+Question: {question}
 
 Review the query:"""
 
@@ -418,10 +416,10 @@ Selected Columns: [table1.col1, table2.col2, ...]"""
 
         user_prompt = f"""Database: {db_id}
 
-Question: {question}
-
 Database Tables:
 {table_list}
+
+Question: {question}
 
 Identify the relevant tables and columns:"""
 
@@ -451,10 +449,10 @@ Step 2: [e.g., "Filter rows where column X = value Y"]
 Step 3: [e.g., "Aggregate by column Z and count"]
 ..."""
 
-        user_prompt = f"""Question: {question}
-
-Selected Schema:
+        user_prompt = f"""Selected Schema:
 {selected_schema}
+
+Question: {question}
 
 Decompose the question into a step-by-step plan:"""
 
@@ -495,13 +493,13 @@ Workflow:
 3. Execute the SQL with execute_sql()
 4. If errors occur, debug and retry"""
 
-        user_prompt = f"""Question: {question}
-
-Selected Schema:
+        user_prompt = f"""Selected Schema:
 {selected_schema}
 
 Plan:
 {plan}
+
+Question: {question}
 
 Generate and verify the SQL query:"""
 
