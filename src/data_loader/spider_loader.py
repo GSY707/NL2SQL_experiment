@@ -72,7 +72,6 @@ class SpiderLoader(BaseDataLoader):
             )
             ps_module = importlib.util.module_from_spec(ps_spec)
             ps_spec.loader.exec_module(ps_module)
-            get_schema = ps_module.get_schema
             get_sql = ps_module.get_sql
             Schema = ps_module.Schema
             
@@ -97,13 +96,14 @@ class SpiderLoader(BaseDataLoader):
             difficulty = None
             if has_evaluator:
                 try:
-                    # Build path to the SQLite database file
-                    db_sqlite_path = os.path.join(
-                        self.paths["database"],
-                        db_id,
-                        f"{db_id}.sqlite"
-                    )
-                    schema_dict = get_schema(db_sqlite_path)
+                    # Build schema dict from already-loaded SchemaInfo to avoid
+                    # dependency on SQLite database files being present on disk.
+                    schema_dict = {
+                        table.table_name.lower(): [
+                            col.column_name.lower() for col in table.columns
+                        ]
+                        for table in schema.tables
+                    }
                     schema_obj = Schema(schema_dict)
                     sql_dict = get_sql(schema_obj, gold_sql)
                     difficulty = evaluator.eval_hardness(sql_dict)
