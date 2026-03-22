@@ -1,30 +1,34 @@
 # NL2SQL Experiment
 
 这是一个关于自然语言转 SQL (Text-to-SQL) 的实验性项目。
-核心目标是测试并评估以 **DeepSeek-v3.2** 为核心的多种 Text-to-SQL 策略（包括 Baseline, Chain-of-Thought, Agentic Workflow 等）在标准数据集上的准确率。
+核心目标是测试并评估多种 LLM（DeepSeek-v3.2、GPT-4o-mini、Gemini 等）在 **8 种 Text-to-SQL 策略**（Baseline / Self-Correction / Agentic Workflow 等）下的准确率，覆盖 Spider、BIRD、CoSQL、Spider 2.0 四个标准数据集。
 
 ## 📂 文档索引 (Documentation)
 
 ### 1. 项目定义
-- **[项目目标](文档/项目定义/项目目标.md)**: 详细描述了实验的核心目标、待测试的策略（如 Agent 角色拆解）、以及使用的测试数据集。
+- **[项目目标](文档/项目定义/项目目标.md)**: 实验核心目标、8 种待测策略、测试数据集与评估指标。
 
 ### 2. 项目管理
-- **[开发规则](开发规则.md)**: 包含项目的文件结构规范、开发流程（6阶段法）及编码原则。
-- **[任务列表 (Todo)](todo.md)**: 当前项目的待办事项与进度追踪。
-- **[历史与规划](开发状况、历史与规划.md)**: 记录项目的开发日志、当前状态概览及未来规划。
+- **[开发规则 / AI 指令](开发规则.md)**: 项目文件结构规范、AI 协作规则、当前阶段任务说明。
+- **[任务列表 (Todo)](todo.md)**: 当前项目待办事项与进度追踪。
 
 ### 3. 项目研究
-- **[评估流程研究报告](文档/项目研究/评估流程研究报告.md)**: Spider / BIRD / Spider 2.0 / CoSQL 四套评估脚本的机制分析与适配计划。
-- **[LLM与框架可行性验证报告](文档/项目研究/LLM与框架可行性验证报告.md)**: GPT-4o-mini / Gemini / DeepSeek API 接入测试，以及 Vanna AI 框架扩展性验证。
+- **[评估流程研究报告](文档/项目研究/评估流程研究报告.md)**: Spider / BIRD / Spider 2.0 / CoSQL 官方评估脚本机制分析与适配方案。
+- **[LLM 与框架可行性验证报告](文档/项目研究/LLM与框架可行性验证报告.md)**: GPT-4o-mini / Gemini / DeepSeek API 接入测试，Vanna AI 框架扩展性验证。
 
-### 4. L1 模块设计
-- **[数据加载器设计](文档/项目文档/L1/数据加载器设计.md)**: 统一的 Sample / SchemaInfo / DatasetBundle 数据结构及工厂模式加载器设计。
-- **[实验日志格式设计](文档/项目文档/L1/实验日志格式设计.md)**: JSONL 日志 Schema，覆盖 Baseline 到 Multi-Role Agent 的全策略记录格式。
-- **[向量数据库选型报告](文档/项目文档/L1/向量数据库选型报告.md)**: ChromaDB vs FAISS 选型分析，最终选定 ChromaDB。
-- **[数据准备指南](文档/项目文档/数据准备指南.md)**: 各数据集的下载与放置说明。
+### 4. L1 模块设计（高层设计）
+- **[数据加载器设计](文档/项目文档/L1/数据加载器设计.md)**: Sample / SchemaInfo / DatasetBundle 数据结构与工厂模式设计。
+- **[实验日志格式设计](文档/项目文档/L1/实验日志格式设计.md)**: JSONL 日志 Schema，覆盖全策略记录格式。
+- **[向量数据库选型报告](文档/项目文档/L1/向量数据库选型报告.md)**: ChromaDB vs FAISS 对比，最终选定 ChromaDB。
+- **[数据准备指南](文档/项目文档/数据准备指南.md)**: 各数据集下载与放置说明。
 
-### 5. L2 模块设计
-待补充：文档/项目文档/L2/
+### 5. L2 模块设计（详细设计）
+- **[数据加载器 L2](文档/项目文档/L2/数据加载器L2详细设计.md)**: Schema 序列化、DB 连接池、采样器详细实现。
+- **[实验运行器 L2](文档/项目文档/L2/实验运行器L2详细设计.md)**: CLI 参数解析、批量执行、断点续跑逻辑。
+- **[策略执行器 L2](文档/项目文档/L2/策略执行器L2详细设计.md)**: 全策略系统提示词、SQL 提取正则、工具调用。
+- **[评估器 L2](文档/项目文档/L2/评估器L2详细设计.md)**: 各数据集评估逻辑与后处理。
+- **[Vanna 框架说明](文档/项目文档/L2/Vanna框架生成SQL说明.md)**: Vanna 集成细节与训练流程。
+- **[LLM 速率限制与并发配置](文档/项目文档/LLM供应商速率限制与并发配置.md)**: 各供应商速率测试结果与并发参数。
 
 ## 🚀 当前状态 (Status)
 
@@ -36,15 +40,17 @@
 - ✅ 阶段3：L1 模块定义 — 四大核心模块的高层设计完成
 - ✅ 阶段4：L2 模块思路 — 所有模块的详细设计完成
 - ✅ 阶段5：模块实现 — 所有核心功能已实现并通过测试
-- ✅ 阶段6.6：高级策略实现 — FewShotPro, Workflow, Agent, Vanna 全部实现
+- ✅ 阶段6.6：高级策略实现 — FewShotPro, Workflow, Agent, MultiRoleAgent, Vanna 全部实现
+- 🔄 阶段6：综合测试与优化 — 进行中（待完成各数据集完整测试与性能优化）
 
 当前正式代码模块：
-- `src/common/llm_client.py` — 统一 LLM 客户端（GPT-4o-mini / Gemini / DeepSeek）
-- `src/data_loader/` — 数据加载器模块（支持 Spider, BIRD, CoSQL, Spider 2.0）
-- `src/strategies/` — 策略执行器模块（Direct Baseline, Few-shot, Self-correction）
-- `src/evaluator/` — 评估器模块（集成官方评估脚本）
-- `src/runner/` — 实验运行器模块（CLI 接口、日志记录、进度追踪）
-- `test/` — 完整的单元测试和集成测试（34个测试，全部通过）
+- `src/common/llm_client.py` — 统一 LLM 客户端（DeepSeek / GPT-4o-mini / Gemini / LongCat）
+- `src/data_loader/` — 数据加载器（Spider, BIRD, CoSQL, Spider 2.0）
+- `src/strategies/` — 8 种策略执行器（见下方策略表）
+- `src/evaluator/` — 评估器（集成官方评估脚本）
+- `src/runner/` — 实验运行器（CLI 接口、JSONL 日志、断点续跑、进度追踪）
+- `src/scripts/` — 批量测试、Vertex AI 批处理、ELO 可视化等工具脚本
+- `test/` — 完整的单元测试（34个测试，全部通过）
 
 ## 🛠️ 使用说明 (Usage)
 
@@ -63,7 +69,7 @@ cd NL2SQL_experiment
 
 2. **安装依赖**
 ```bash
-pip install tiktoken jsonlines pyyaml openai google-genai
+pip install tiktoken jsonlines pyyaml openai google-genai chromadb vanna pytest
 ```
 
 3. **配置 API Keys**
@@ -209,7 +215,7 @@ python -m src.runner \
 |------|------|--------|
 | `--dataset` | 数据集名称 | `spider`, `bird`, `cosql`, `spider2` |
 | `--strategy` | 策略名称 | `baseline_direct`, `baseline_fewshot`, `self_correction`, `baseline_fewshot_pro`, `workflow`, `agent_heuristic`, `agent_multi_role`, `framework_vanna` |
-| `--model` | LLM 模型 | `gpt-4o-mini`, `gemini-2.0-flash-lite`, `deepseek-chat` |
+| `--model` | LLM 模型 | `deepseek-chat`, `gpt-4o-mini`, `gemini-2.0-flash-lite` |
 | `--n-samples` | 总样本数 | `100` |
 | `--n-per-difficulty` | 每个难度的样本数 | `20` |
 | `--difficulties` | 难度级别列表 | `easy medium hard` |
@@ -285,70 +291,81 @@ python -m pytest test/test_integration.py -v
 
 ## 🎯 支持的策略
 
-| 策略 | 状态 | 说明 |
-|------|------|------|
-| Direct Baseline | ✅ | 零样本直接生成 |
-| Few-shot Baseline | ✅ | 基于固定示例的少样本学习 |
-| Self-correction | ✅ | 带执行反馈的自我纠错 |
-| Few-shot Pro | ✅ | 利用llm生成相似样本 |
-| Workflow Strategy | ✅ | 三阶段推理工作流 (分析→生成→验证) |
-| Agent Strategy | ✅ | 工具使用型 Agent (execute_sql, inspect_values) |
-| Vanna Strategy | ✅ | Vanna RAG 框架集成 |
+| 策略名称（`--strategy`） | 说明 |
+|--------------------------|------|
+| `baseline_direct` | 零样本直接生成 |
+| `baseline_fewshot` | 基于固定示例的少样本学习 |
+| `baseline_fewshot_pro` | LLM 即时生成逻辑链参考案例（运行时调用，无需预建索引） |
+| `self_correction` | 带执行反馈的自我纠错（最多 3 次重试） |
+| `workflow` | 三阶段推理工作流（Schema 分析 → SQL 生成 → 结果验证） |
+| `agent_heuristic` | 工具使用型 Agent（启发式提示，工具：execute_sql / search_schema / inspect_values） |
+| `agent_multi_role` | 多角色 Agent 流水线（Selector → Decomposer → Refiner） |
+| `framework_vanna` | Vanna RAG 框架集成（ChromaDB 向量检索） |
 
 ## 💻 开发指南 (Development)
 
-请严格遵守 [开发规则](开发规则.md) 进行贡献。
+请参阅 [开发规则 / AI 指令](开发规则.md)。
 
-1. **文件结构**: 所有新功能开发请在 `ongoing_tasks/` 下进行。
-2. **配置管理**: 敏感信息 (API Keys) 存放在 `keys.yaml`，全局配置存放在 `config.yaml`。
-3. **日志**: 使用 Python logging 模块，开发过程中请查看 `log/` 目录。
+1. **文件结构**: 严格遵守目录规范，禁止在根目录随意创建文件。
+2. **配置管理**: 敏感信息（API Keys）存放在 `keys.yaml`，全局配置在 `config.yaml`。
+3. **日志**: 使用 Python logging 模块，日志文件存放在 `log/` 目录。
 4. **测试**: 所有新功能必须包含单元测试。
 
 ### 代码结构
 
 ```
 src/
-├── common/              # 公共模块
-│   └── llm_client.py   # 统一 LLM 客户端
-├── data_loader/         # 数据加载器
-│   ├── models.py       # 数据模型
-│   ├── base.py         # 抽象基类
+├── common/
+│   └── llm_client.py        # 统一 LLM 客户端（DeepSeek / GPT / Gemini / LongCat）
+├── data_loader/             # 数据加载器
+│   ├── models.py            # Sample, SchemaInfo, TableInfo, ColumnInfo
+│   ├── base.py              # 抽象基类
 │   ├── spider_loader.py
 │   ├── bird_loader.py
 │   ├── cosql_loader.py
 │   ├── spider2_loader.py
-│   ├── factory.py      # 工厂模式
-│   └── ...
-├── strategies/          # 策略执行器
-│   ├── models.py       # 策略模型
-│   ├── base.py         # 抽象基类
+│   ├── schema_serializer.py # create_table / compact / detailed 三种格式
+│   └── factory.py           # 工厂模式
+├── strategies/              # 策略执行器
+│   ├── models.py
+│   ├── base.py
 │   ├── baseline_direct.py
 │   ├── baseline_fewshot.py
+│   ├── fewshot_pro.py
 │   ├── self_correction.py
-│   ├── fewshot_selector.py     # Few-shot 示例选择器
-│   ├── fewshot_pro.py          # Few-shot Pro (LLM生成案例，存在问题，需要修改)
-│   ├── workflow.py             # Workflow 策略 (三阶段推理)
-│   ├── agent.py                # Agent 策略 (工具使用)
-│   ├── vanna_strategy.py       # Vanna RAG 策略
-│   ├── build_fewshot_pro_index.py  # Few-shot Pro 索引构建脚本
-│   ├── factory.py      # 工厂模式
-│   └── ...
-├── evaluator/           # 评估器
-│   ├── models.py       # 评估模型
-│   ├── base.py         # 抽象基类
+│   ├── workflow.py
+│   ├── agent.py             # agent_heuristic
+│   ├── agent_multi_role.py  # agent_multi_role
+│   ├── vanna_strategy.py    # framework_vanna
+│   ├── prompt_builder.py
+│   ├── sql_extractor.py
+│   └── factory.py
+├── evaluator/               # 评估器
+│   ├── models.py
+│   ├── base.py
 │   ├── spider_adapter.py
 │   ├── bird_adapter.py
 │   ├── cosql_adapter.py
 │   ├── spider2_adapter.py
-│   └── evaluator.py    # 主评估器
-└── runner/              # 实验运行器
-    ├── config.py       # 配置模型
-    ├── log_writer.py   # 日志写入器
-    ├── progress_tracker.py  # 进度追踪
-    ├── experiment_runner.py # 主运行器
-    └── __main__.py     # CLI 入口
+│   └── evaluator.py
+├── runner/                  # 实验运行器
+│   ├── config.py
+│   ├── log_writer.py
+│   ├── progress_tracker.py
+│   ├── experiment_runner.py
+│   └── __main__.py          # CLI 入口
+├── scripts/                 # 工具脚本
+│   ├── run_batch_test.py    # 批量实验（多供应商并发）
+│   ├── run_vertex_batch_submit.py  # Vertex AI 真批处理
+│   ├── visualize_elo.py     # ELO 评分可视化
+│   └── download_bird.py     # BIRD 数据集下载
+└── evaluation/              # 集成官方评估脚本
+    ├── spider/
+    ├── bird/
+    ├── cosql/
+    └── spider2/
 config/
-└── fewshot_examples.yaml   # Few-shot 示例配置
+└── fewshot_examples.yaml    # Few-shot 示例配置
 ```
 
 ## 📝 许可证 (License)
