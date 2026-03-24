@@ -13,6 +13,10 @@ dev:
   debug_mode: true
   mock_execution: false # If true, sql execution is bypassed
 
+vertex:
+  project_id: "skzy-assistant"
+  service_account_email: "vertex-express@skzy-assistant.iam.gserviceaccount.com"
+
 agent:
   max_steps: 10
   timeout: 30 # seconds

@@ -69,7 +69,7 @@ cd NL2SQL_experiment
 
 2. **安装依赖**
 ```bash
-pip install tiktoken jsonlines pyyaml openai google-genai chromadb vanna pytest
+pip install tiktoken jsonlines pyyaml openai google-genai chromadb vanna matplotlib numpy pytest
 ```
 
 3. **配置 API Keys**
@@ -78,9 +78,19 @@ pip install tiktoken jsonlines pyyaml openai google-genai chromadb vanna pytest
 ```yaml
 api_keys:
   vectorengine: "your-vectorengine-key"
-  gemini: "your-gemini-api-key"
-  deepseek: "your-deepseek-api-key"
+  gemini_api_key: "your-google-ai-api-key"   # 推荐：支持所有 Gemini 模型
+  deepseek_direct: "your-deepseek-api-key"
+  longcat: "your-longcat-api-key"
 ```
+
+> **Gemini 调用方式说明**
+>
+> - 若 `keys.yaml` 中配置了 `gemini_api_key`（或旧字段名 `gemini`），客户端将使用
+>   **Google AI API**（`generativelanguage.googleapis.com`）并通过 `google-genai` SDK 发起请求，
+>   支持所有公开的 Gemini 模型（`gemini-2.0-flash`、`gemini-2.5-pro`、`gemini-exp-*` 等）。
+> - 若未配置 API Key，客户端将回退到 **Vertex AI 全局端点**
+>   （`aiplatform.googleapis.com`），需要配置 `gcloud` CLI 并设置
+>   `vertex.project_id`（在 `config.yaml`）。
 
 4. **准备数据集**
 
@@ -208,6 +218,60 @@ python -m src.runner \
 #### 5. 断点续跑
 
 实验会自动保存进度到 JSONL 日志文件。如果实验中断，再次运行相同命令会自动从上次中断的地方继续。
+
+#### 6. 生成 ELO 可视化图表
+
+使用 [src/scripts/visualize_elo.py](src/scripts/visualize_elo.py) 可以把批量测试报告中的执行准确率换算成 NL2SQL-ELO，并生成多策略折线图。
+
+```bash
+# 使用批量测试报告生成图表
+python -m src.scripts.visualize_elo \
+  --input log/reports/e2e_test_report_20260323_040614.json
+
+# 合并多次测试结果并生成图表（重复数据点按样本数加权平均）
+python -m src.scripts.visualize_elo \
+  --input log/reports/run1.json log/reports/run2.json
+
+# 指定输出路径
+python -m src.scripts.visualize_elo \
+  --input log/reports/e2e_test_report_20260323_040614.json \
+  --output log/reports/elo_chart_latest.png
+
+# 仅绘制某个数据集
+python -m src.scripts.visualize_elo \
+  --input log/reports/e2e_test_report_20260323_040614.json \
+  --dataset spider
+
+# 使用内置演示数据
+python -m src.scripts.visualize_elo --demo
+```
+
+说明：
+- 输入文件应为 `src.scripts.run_batch_test` 生成的 JSON 汇总报告，典型位置是 `log/reports/e2e_test_report_*.json`。
+- 可同时传入多个 `--input` 文件，脚本会自动合并，对相同 (数据集/模型/策略) 的重复数据点按测试样本数加权平均。
+- 脚本会把横轴设为模型公开 Arena ELO，纵轴设为按执行准确率换算的 NL2SQL-ELO。
+- 若某个模型未在 `MODEL_ELO` 中配置公开 ELO，该模型会被跳过并在控制台提示。
+- 不传 `--output` 时，图表默认输出到 `log/reports/elo_chart_<timestamp>.png`。
+
+#### 7. 合并多次测试报告
+
+使用 [src/scripts/merge_reports.py](src/scripts/merge_reports.py) 可以将多次运行 `run_batch_test.py` 生成的 `.json` 报告合并为单份报告，同时生成对应的 `.md` 文件。
+
+```bash
+# 合并多个 JSON 报告
+python -m src.scripts.merge_reports \
+  --input log/reports/run1.json log/reports/run2.json \
+  --output log/reports/merged_report.json
+
+# 只生成 JSON，不生成 Markdown
+python -m src.scripts.merge_reports \
+  --input run1.json run2.json \
+  --output merged.json --no-markdown
+```
+
+说明：
+- 对相同 (数据集/模型/策略) 的重复条目，按 `total`（样本数）加权平均执行准确率和各难度准确率。
+- 输出的 `.json` 文件可直接作为 `visualize_elo.py` 的输入。
 
 ### CLI 参数说明
 
@@ -357,7 +421,8 @@ src/
 ├── scripts/                 # 工具脚本
 │   ├── run_batch_test.py    # 批量实验（多供应商并发）
 │   ├── run_vertex_batch_submit.py  # Vertex AI 真批处理
-│   ├── visualize_elo.py     # ELO 评分可视化
+│   ├── visualize_elo.py     # ELO 评分可视化（支持多文件合并输入）
+│   ├── merge_reports.py     # 合并多次测试报告（JSON + Markdown）
 │   └── download_bird.py     # BIRD 数据集下载
 └── evaluation/              # 集成官方评估脚本
     ├── spider/
