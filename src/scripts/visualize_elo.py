@@ -51,8 +51,8 @@ def _setup_cjk_font() -> None:
 _setup_cjk_font()
 
 import matplotlib.pyplot as plt
-import matplotlib.patches as mpatches
 import numpy as np
+from matplotlib.lines import Line2D
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +122,11 @@ LINE_COLORS = [
 
 LINE_MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
 
+LABEL_VERTICAL_STEP_PT = 9
+LABEL_BASE_Y_OFFSET_PT = 4
+LABEL_X_OFFSET_EDGE_PT = 6
+LABEL_X_OFFSET_CENTER_PT = 10
+
 
 # ============================================================
 # ELO 换算
@@ -142,8 +147,81 @@ def accuracy_to_perf_elo(accuracy: float, base: float = PERF_ELO_BASE, scale: fl
     Returns:
         ELO 分数（浮点数）
     """
-    p = max(ACC_CLIP_MIN, min(ACC_CLIP_MAX, accuracy))
-    return base + scale * math.log10(p / (1.0 - p))
+    accuracy_arr = np.asarray(accuracy, dtype=float)
+    p = np.clip(accuracy_arr, ACC_CLIP_MIN, ACC_CLIP_MAX)
+    perf_elo = base + scale * np.log10(p / (1.0 - p))
+    if np.isscalar(accuracy):
+        return float(perf_elo)
+    return perf_elo
+
+
+def perf_elo_to_accuracy(perf_elo, base: float = PERF_ELO_BASE, scale: float = PERF_ELO_SCALE):
+    """将 NL2SQL-ELO 反换算为执行准确率。支持标量和 numpy 数组。"""
+    perf_elo_arr = np.asarray(perf_elo, dtype=float)
+    odds = np.power(10.0, (perf_elo_arr - base) / scale)
+    accuracy = odds / (1.0 + odds)
+    accuracy = np.clip(accuracy, ACC_CLIP_MIN, ACC_CLIP_MAX)
+    if np.isscalar(perf_elo):
+        return float(accuracy)
+    return accuracy
+
+
+def build_model_tick_labels(sorted_models: list[tuple[str, float]]) -> list[str]:
+    """构造 x 轴标签，显示模型名与对应的 Arena ELO。"""
+    return [f"{model}\nELO {int(round(elo))}" for model, elo in sorted_models]
+
+
+def build_annotation_layout(
+    strategy_data: dict[str, list[tuple[float, float, str]]],
+    x_ticks: list[float],
+) -> dict[tuple[str, str], tuple[int, int, str]]:
+    """为每个点生成标注偏移，减少同一模型列内的文本重叠。"""
+    layout: dict[tuple[str, str], tuple[int, int, str]] = {}
+    x_position_index = {x: idx for idx, x in enumerate(x_ticks)}
+
+    points_by_model: dict[str, list[tuple[str, float, float]]] = {}
+    for strategy, points in strategy_data.items():
+        for x, y, model in points:
+            points_by_model.setdefault(model, []).append((strategy, x, y))
+
+    for model, model_points in points_by_model.items():
+        sorted_points = sorted(model_points, key=lambda item: item[2])
+        total = len(sorted_points)
+        center = (total - 1) / 2
+
+        for rank, (strategy, x, _y) in enumerate(sorted_points):
+            y_offset = int(round((rank - center) * LABEL_VERTICAL_STEP_PT + LABEL_BASE_Y_OFFSET_PT))
+
+            x_idx = x_position_index.get(x, 0)
+            is_left_edge = x_idx == 0
+            is_right_edge = x_idx == len(x_ticks) - 1
+            if is_left_edge:
+                x_offset = LABEL_X_OFFSET_EDGE_PT
+                horizontal_alignment = "left"
+            elif is_right_edge:
+                x_offset = -LABEL_X_OFFSET_EDGE_PT
+                horizontal_alignment = "right"
+            else:
+                direction = -1 if rank % 2 == 0 else 1
+                x_offset = direction * LABEL_X_OFFSET_CENTER_PT
+                horizontal_alignment = "right" if direction < 0 else "left"
+
+            layout[(strategy, model)] = (x_offset, y_offset, horizontal_alignment)
+
+    return layout
+
+
+def get_strategy_plot_order(
+    strategy_data: dict[str, list[tuple[float, float, str]]],
+) -> list[str]:
+    """按平均表现从高到低排序策略，提升图例与绘图顺序的可读性。"""
+    return sorted(
+        strategy_data.keys(),
+        key=lambda strategy: (
+            -np.mean([point[1] for point in strategy_data[strategy]]),
+            STRATEGY_DISPLAY_NAMES.get(strategy, strategy),
+        ),
+    )
 
 
 # ============================================================
@@ -298,11 +376,12 @@ def plot_elo_chart(
     # 按 ELO 排序，用于 x 轴刻度
     sorted_models = sorted(plotted_models.items(), key=lambda kv: kv[1])
     x_ticks = [elo for _, elo in sorted_models]
-    x_labels = [name for name, _ in sorted_models]
+    x_labels = build_model_tick_labels(sorted_models)
 
     # 绘制每条策略线
-    strategies_sorted = sorted(strategy_data.keys())
-    legend_patches = []
+    strategies_sorted = get_strategy_plot_order(strategy_data)
+    annotation_layout = build_annotation_layout(strategy_data, x_ticks)
+    legend_handles = []
 
     for idx, strategy in enumerate(strategies_sorted):
         points = strategy_data[strategy]
@@ -328,36 +407,44 @@ def plot_elo_chart(
 
         # 标注各点的准确率
         for x, y, model in points:
-            # 将 ELO 反换算回准确率以显示
-            acc = 1.0 / (1.0 + 10 ** (-(y - PERF_ELO_BASE) / PERF_ELO_SCALE))
+            acc = perf_elo_to_accuracy(y)
+            x_offset, y_offset, horizontal_alignment = annotation_layout[(strategy, model)]
             ax.annotate(
                 f"{acc:.1%}",
                 xy=(x, y),
-                xytext=(4, 6),
+                xytext=(x_offset, y_offset),
                 textcoords="offset points",
                 fontsize=8,
                 color=color,
+                ha=horizontal_alignment,
+                bbox={"boxstyle": "round,pad=0.12", "fc": "white", "ec": "none", "alpha": 0.65},
                 zorder=4,
             )
 
-        legend_patches.append(
-            mpatches.Patch(color=color, label=display_name)
+        legend_handles.append(
+            Line2D(
+                [0], [0],
+                color=color,
+                marker=marker,
+                linewidth=2,
+                markersize=8,
+                label=display_name,
+            )
         )
 
     # ── X 轴：模型 ELO（比例间距自动体现差距）────────────────
     ax.set_xticks(x_ticks)
-    ax.set_xticklabels(x_labels, rotation=18, ha="right", fontsize=10)
+    ax.set_xticklabels(x_labels, rotation=0, ha="center", fontsize=10)
 
-    # 添加 ELO 分数标注到刻度下方（使用 x 轴坐标系）
-    ax.tick_params(axis="x", which="major", pad=18)
+    ax.tick_params(axis="x", which="major", pad=14)
 
     # ── Y 轴：NL2SQL-ELO ─────────────────────────────────────
     ax.set_ylabel("NL2SQL Performance ELO", fontsize=12)
     ax.set_xlabel("Model Arena ELO  (x-axis spacing reflects ELO gap)", fontsize=12)
 
-    # 添加 Y 轴准确率参考刻度（在 ax 绘图完成后再设置 twinx 范围）
-    ref_accuracies = [0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 0.95]
-    ref_elos = [accuracy_to_perf_elo(a) for a in ref_accuracies]
+    ref_accuracies = [
+        0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95
+    ]
 
     # ── 图表样式 ─────────────────────────────────────────────
     chart_title = title or (
@@ -367,7 +454,7 @@ def plot_elo_chart(
     ax.set_title(chart_title, fontsize=14, fontweight="bold", pad=14)
 
     ax.legend(
-        handles=legend_patches,
+        handles=legend_handles,
         loc="upper left",
         fontsize=10,
         framealpha=0.85,
@@ -378,16 +465,32 @@ def plot_elo_chart(
     ax.grid(True, linestyle="--", alpha=0.5, zorder=1)
     ax.set_axisbelow(True)
 
+    y_values = [point[1] for points in strategy_data.values() for point in points]
+    if y_values:
+        y_margin = max(14, (max(y_values) - min(y_values)) * 0.08)
+        ax.set_ylim(min(y_values) - y_margin, max(y_values) + y_margin)
+
     # 扩展 x 轴范围，避免边缘数据点被截断
     if x_ticks:
         margin = max(10, (max(x_ticks) - min(x_ticks)) * 0.08) if len(x_ticks) > 1 else 30
         ax.set_xlim(min(x_ticks) - margin, max(x_ticks) + margin)
 
-    # 右侧 Y 轴：准确率参考（在布局确定后设置，避免 ylim 竞争）
-    ax2 = ax.twinx()
-    ax2.set_ylim(ax.get_ylim())
-    ax2.set_yticks(ref_elos)
-    ax2.set_yticklabels([f"{a:.0%}" for a in ref_accuracies], fontsize=9)
+    # 右侧 Y 轴：使用真实的函数映射，保证与左轴严格对齐
+    ax2 = ax.secondary_yaxis("right", functions=(perf_elo_to_accuracy, accuracy_to_perf_elo))
+    y_min, y_max = ax.get_ylim()
+    visible_acc_min = perf_elo_to_accuracy(y_min)
+    visible_acc_max = perf_elo_to_accuracy(y_max)
+    visible_ref_accuracies = [
+        acc for acc in ref_accuracies
+        if visible_acc_min <= acc <= visible_acc_max
+    ]
+    if len(visible_ref_accuracies) < 3:
+        visible_ref_accuracies = [
+            round(acc, 2) for acc in np.linspace(visible_acc_min, visible_acc_max, 4)
+        ]
+
+    ax2.set_yticks(visible_ref_accuracies)
+    ax2.set_yticklabels([f"{a:.0%}" for a in visible_ref_accuracies], fontsize=9)
     ax2.set_ylabel("Execution Accuracy (reference)", fontsize=10)
 
     fig.tight_layout()

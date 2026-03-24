@@ -69,7 +69,7 @@ cd NL2SQL_experiment
 
 2. **安装依赖**
 ```bash
-pip install tiktoken jsonlines pyyaml openai google-genai chromadb vanna pytest
+pip install tiktoken jsonlines pyyaml openai google-genai chromadb vanna matplotlib numpy pytest
 ```
 
 3. **配置 API Keys**
@@ -208,6 +208,35 @@ python -m src.runner \
 #### 5. 断点续跑
 
 实验会自动保存进度到 JSONL 日志文件。如果实验中断，再次运行相同命令会自动从上次中断的地方继续。
+
+#### 6. 生成 ELO 可视化图表
+
+使用 [src/scripts/visualize_elo.py](src/scripts/visualize_elo.py) 可以把批量测试报告中的执行准确率换算成 NL2SQL-ELO，并生成多策略折线图。
+
+```bash
+# 使用批量测试报告生成图表
+python -m src.scripts.visualize_elo \
+  --input log/reports/e2e_test_report_20260323_040614.json
+
+# 指定输出路径
+python -m src.scripts.visualize_elo \
+  --input log/reports/e2e_test_report_20260323_040614.json \
+  --output log/reports/elo_chart_latest.png
+
+# 仅绘制某个数据集
+python -m src.scripts.visualize_elo \
+  --input log/reports/e2e_test_report_20260323_040614.json \
+  --dataset spider
+
+# 使用内置演示数据
+python -m src.scripts.visualize_elo --demo
+```
+
+说明：
+- 输入文件应为 `src.scripts.run_batch_test` 生成的 JSON 汇总报告，典型位置是 `log/reports/e2e_test_report_*.json`。
+- 脚本会把横轴设为模型公开 Arena ELO，纵轴设为按执行准确率换算的 NL2SQL-ELO。
+- 若某个模型未在 `MODEL_ELO` 中配置公开 ELO，该模型会被跳过并在控制台提示。
+- 不传 `--output` 时，图表默认输出到 `log/reports/elo_chart_<timestamp>.png`。
 
 ### CLI 参数说明
 

@@ -105,6 +105,14 @@ def get_provider(model_name: str) -> str:
         return "vectorengine"
 
 
+def get_concurrency_group(model_name: str) -> str:
+    """Return the concurrency group key for a model."""
+    provider = get_provider(model_name)
+    if provider == "gemini":
+        return f"gemini::{model_name}"
+    return provider
+
+
 def run_single_experiment(
     runner: ExperimentRunner,
     dataset: str,
@@ -113,17 +121,18 @@ def run_single_experiment(
     n_samples: int,
     difficulties: list[str] | None,
     resume: bool,
-    provider_semaphores: dict[str, threading.Semaphore],
+    concurrency_semaphores: dict[str, threading.Semaphore],
 ) -> dict:
-    """Run a single experiment with provider-level concurrency control."""
+    """Run a single experiment with provider/model concurrency control."""
     provider = get_provider(model)
-    semaphore = provider_semaphores.get(provider)
+    concurrency_group = get_concurrency_group(model)
+    semaphore = concurrency_semaphores.get(concurrency_group)
     exp_id = f"{dataset}/{strategy}/{model}"
     logger.info(f"[QUEUED] {exp_id}")
 
     start = time.time()
 
-    # Acquire provider semaphore to respect per-provider concurrency
+    # Acquire semaphore to respect per-provider or per-model concurrency.
     if semaphore:
         semaphore.acquire()
 
@@ -473,9 +482,12 @@ def main():
     # Initialize runner
     runner = ExperimentRunner("config.yaml", "path.yaml")
 
-    # Create per-provider semaphores (each provider gets its own limit)
-    providers = set(get_provider(m) for m in models)
-    provider_semaphores = {p: threading.Semaphore(provider_limits.get(p, 3)) for p in providers}
+    # Create semaphores. Gemini is limited per model; other providers remain provider-wide.
+    concurrency_groups = {get_concurrency_group(m) for m in models}
+    concurrency_semaphores = {}
+    for group in concurrency_groups:
+        provider = group.split("::", 1)[0]
+        concurrency_semaphores[group] = threading.Semaphore(provider_limits.get(provider, 3))
 
     # Build experiment list
     experiments = []
@@ -496,7 +508,7 @@ def main():
                 runner, dataset, model, strat, args.samples,
                 difficulties,
                 args.resume,
-                provider_semaphores,
+                concurrency_semaphores,
             )
             futures[future] = (dataset, strat, model)
 
