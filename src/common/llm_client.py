@@ -10,6 +10,8 @@ import yaml
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar
 
+from google import genai as google_genai
+from google.genai import types as google_genai_types
 from openai import OpenAI
 
 logger = logging.getLogger(__name__)
@@ -99,10 +101,11 @@ class LLMResponse:
 class UnifiedLLMClient:
     """
     Unified LLM client supporting multiple providers:
-      - DeepSeek   (OpenAI SDK, base_url=deepseek)
-      - LongCat    (OpenAI SDK, base_url=longcat)
-    - Gemini     (Vertex AI global endpoint via OAuth access token)
-      - VectorEngine (REST API, OpenAI proxy)
+      - DeepSeek      (OpenAI SDK, base_url=deepseek)
+      - LongCat       (OpenAI SDK, base_url=longcat)
+      - Gemini        (Google AI API via API key — all Gemini models; or
+                       Vertex AI global endpoint via OAuth access token)
+      - VectorEngine  (REST API, OpenAI proxy)
 
     API availability tracking (class-level, shared across instances):
       - Providers that return "model not found" or "quota exceeded" are permanently
@@ -157,12 +160,16 @@ class UnifiedLLMClient:
                 self.vertex_custom_key = keys.get('vertex_custom')
                 self.deepseek_key = keys.get('deepseek_direct')
                 self.longcat_key = keys.get('longcat')
+                # Google AI API key — enables all Gemini models via generativelanguage.googleapis.com.
+                # Accepts either 'gemini_api_key' or the legacy 'gemini' key name.
+                self.gemini_api_key = keys.get('gemini_api_key') or keys.get('gemini')
         else:
             logger.warning("keys.yaml not found.")
             self.vectorengine_key = None
             self.vertex_custom_key = None
             self.deepseek_key = None
             self.longcat_key = None
+            self.gemini_api_key = None
 
     def _init_clients(self):
         """Initialize OpenAI-compatible clients for relevant providers."""
@@ -572,7 +579,10 @@ class UnifiedLLMClient:
                 if "longcat" in model_lower:
                     result = self._call_longcat(messages, temperature, tools)
                 elif "gemini" in model_lower:
-                    result = self._call_gemini_vertex(messages, temperature, tools)
+                    if self.gemini_api_key:
+                        result = self._call_gemini_api(messages, temperature, tools)
+                    else:
+                        result = self._call_gemini_vertex(messages, temperature, tools)
                 elif "deepseek" in model_lower:
                     result = self._call_deepseek_direct(messages, temperature, tools)
                 else:
@@ -701,7 +711,68 @@ class UnifiedLLMClient:
             ),
         )
 
+    def _call_gemini_api(self, messages, temperature, tools=None) -> LLMResponse:
+        """Call Google AI API using the google-genai SDK with an API key.
+
+        This path supports all public Gemini models (gemini-2.0-flash,
+        gemini-2.5-pro, gemini-exp-*, etc.) via generativelanguage.googleapis.com.
+        It is preferred over the Vertex AI path whenever ``gemini_api_key`` is set
+        in keys.yaml.
+        """
+        if not self.gemini_api_key:
+            raise ValueError("Google AI API key (gemini_api_key / gemini) not found in keys.yaml")
+
+        client = google_genai.Client(api_key=self.gemini_api_key)
+
+        system_instr = None
+        gemini_contents = []
+
+        for m in messages:
+            if m['role'] == 'system':
+                system_instr = m['content']
+            elif m['role'] == 'user':
+                gemini_contents.append(google_genai_types.Content(
+                    role="user",
+                    parts=[google_genai_types.Part.from_text(text=m['content'])]
+                ))
+            elif m['role'] == 'assistant':
+                gemini_contents.append(google_genai_types.Content(
+                    role="model",
+                    parts=[google_genai_types.Part.from_text(text=m['content'])]
+                ))
+
+        config_args: dict = {'temperature': temperature}
+        if system_instr:
+            config_args['system_instruction'] = system_instr
+        if tools:
+            if isinstance(tools[0], dict) and 'function' in tools[0]:
+                pass  # OpenAI format — skip (TODO: convert to Gemini Tool)
+            else:
+                config_args['tools'] = tools
+
+        response = client.models.generate_content(
+            model=self.model_name,
+            contents=gemini_contents,
+            config=google_genai_types.GenerateContentConfig(**config_args),
+        )
+
+        usage = LLMUsage()
+        if hasattr(response, 'usage_metadata') and response.usage_metadata:
+            meta = response.usage_metadata
+            usage.prompt_tokens = getattr(meta, 'prompt_token_count', 0) or 0
+            usage.completion_tokens = getattr(meta, 'candidates_token_count', 0) or 0
+
+        return LLMResponse(
+            text=response.text or "",
+            usage=usage,
+        )
+
     def _call_gemini_vertex(self, messages, temperature, tools=None) -> LLMResponse:
+        """Call Gemini via Vertex AI REST API using gcloud OAuth access token.
+
+        Fallback path used when no ``gemini_api_key`` is configured.
+        Requires ``gcloud`` CLI to be authenticated.
+        """
         project_id = self._resolve_gemini_project_id()
         access_token = self._get_gemini_access_token()
 
