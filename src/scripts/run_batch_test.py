@@ -50,6 +50,8 @@ logger = logging.getLogger(__name__)
 #   Gemini        | gemini-2.0-flash-lite           | Vertex AI
 #   Gemini        | gemini-2.0-flash                | Vertex AI
 #   Gemini        | gemini-2.5-flash-lite           | Vertex AI
+#   Gemini        | gemini-3-flash-preview          | Vertex AI, verified working
+#   Gemini        | gemini-3-pro-preview            | Vertex AI, verified working
 #   Gemini        | gemini-3.1-flash-lite-preview   | Vertex AI
 #   LongCat       | LongCat-Flash-Lite              |
 #   LongCat       | LongCat-Flash-Chat              |

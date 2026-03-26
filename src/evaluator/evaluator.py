@@ -68,11 +68,19 @@ class Evaluator:
         logger.info(f"Evaluating from log: {log_path}")
         
         # Read log file
-        predictions = []
+        predictions_by_sample: dict[str, dict[str, Any]] = {}
+        anonymous_predictions: list[dict[str, Any]] = []
         with open(log_path, "r", encoding="utf-8") as f:
             for line in f:
                 if line.strip():
-                    predictions.append(json.loads(line))
+                    prediction = json.loads(line)
+                    sample_id = prediction.get("sample_id")
+                    if sample_id:
+                        predictions_by_sample[sample_id] = prediction
+                    else:
+                        anonymous_predictions.append(prediction)
+
+        predictions = list(predictions_by_sample.values()) + anonymous_predictions
         
         if not predictions:
             raise ValueError(f"No predictions found in log: {log_path}")
