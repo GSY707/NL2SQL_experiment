@@ -16,6 +16,7 @@ class ExperimentConfig:
     model: str
     n_per_difficulty: Optional[int] = None
     difficulties: Optional[list[str]] = None
+    sample_ids: Optional[list[str]] = None
     seed: int = 42
     max_retries: int = 3
     timeout_per_sample: int = 120

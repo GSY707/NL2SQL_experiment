@@ -69,6 +69,14 @@ class ExperimentRunner:
                 sampling_override["difficulties"] = exp_config.difficulties
             sampling_override["seed"] = exp_config.seed
             effective_config["sampling"] = sampling_override
+
+        if exp_config.sample_ids is not None:
+            sampling_override = dict(effective_config.get("sampling", {}))
+            sampling_override["enabled"] = False
+            sampling_override["n_per_difficulty"] = None
+            sampling_override["difficulties"] = None
+            sampling_override["seed"] = exp_config.seed
+            effective_config["sampling"] = sampling_override
         
         # Load dataset
         logger.info("Loading dataset...")
@@ -79,6 +87,16 @@ class ExperimentRunner:
             apply_sampling=True
         )
         samples = bundle.samples
+
+        if exp_config.sample_ids is not None:
+            requested_sample_ids = set(exp_config.sample_ids)
+            samples = [sample for sample in samples if sample.sample_id in requested_sample_ids]
+            missing_sample_ids = sorted(requested_sample_ids - {sample.sample_id for sample in samples})
+            if missing_sample_ids:
+                logger.warning(
+                    "Requested sample IDs not found in loaded dataset: %s",
+                    ", ".join(missing_sample_ids[:20]),
+                )
         logger.info(f"Loaded {len(samples)} samples")
         
         if not samples:
@@ -103,7 +121,7 @@ class ExperimentRunner:
         completed_ids = set()
         if exp_config.resume and os.path.exists(log_path):
             completed_ids = self.log_writer.read_completed_ids(log_path)
-            logger.info(f"Resuming from {len(completed_ids)} completed samples")
+            logger.info(f"Resuming from {len(completed_ids)} successful samples")
         
         # Run experiment
         tracker = ProgressTracker(
@@ -112,6 +130,7 @@ class ExperimentRunner:
         )
         run_total_input_tokens = 0
         run_total_output_tokens = 0
+        adapter = self.evaluator._get_adapter(exp_config.dataset)
         
         for sample in samples:
             # Skip if already completed
@@ -128,10 +147,49 @@ class ExperimentRunner:
             run_total_input_tokens += result.metrics.total_input_tokens
             run_total_output_tokens += result.metrics.total_output_tokens
 
-            # Capture per-sample conversation log for debugging.
+            # Capture the main solving conversation before any optional reflection resets it.
             conversation_log = []
             if hasattr(llm_client, 'conversation_log'):
                 conversation_log = list(llm_client.conversation_log)
+
+            sample_eval = None
+            reflection = None
+            reflection_log: list[str] = []
+            if result.predicted_sql:
+                sample_eval = adapter.evaluate_single(
+                    pred_sql=result.predicted_sql,
+                    gold_sql=sample.gold_sql,
+                    db_id=sample.db_id,
+                    db_path=sample.db_path,
+                    sample_id=sample.sample_id,
+                )
+
+                if (
+                    not sample_eval.execution_match
+                    and hasattr(strategy, "debug_reflect_on_error")
+                ):
+                    if hasattr(llm_client, 'reset_conversation_log'):
+                        llm_client.reset_conversation_log()
+                    try:
+                        reflection = strategy.debug_reflect_on_error(
+                            sample=sample,
+                            llm_client=llm_client,
+                            strategy_config=self.config,
+                            predicted_sql=result.predicted_sql,
+                            evaluation_error=sample_eval.error,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Debug reflection failed for %s: %s",
+                            sample.sample_id,
+                            exc,
+                        )
+                        reflection = {
+                            "status": "error",
+                            "error_message": str(exc),
+                        }
+                    if hasattr(llm_client, 'conversation_log'):
+                        reflection_log = list(llm_client.conversation_log)
 
             # Create log record
             record = {
@@ -147,6 +205,15 @@ class ExperimentRunner:
                     "final_answer_sql": result.predicted_sql,
                     "status": result.status,
                     "error_message": result.error_message,
+                    "evaluation": (
+                        {
+                            "execution_match": sample_eval.execution_match,
+                            "exact_match": sample_eval.exact_match,
+                            "error": sample_eval.error,
+                        }
+                        if sample_eval is not None
+                        else None
+                    ),
                     "metrics": {
                         "total_input_tokens": result.metrics.total_input_tokens,
                         "total_output_tokens": result.metrics.total_output_tokens,
@@ -154,8 +221,10 @@ class ExperimentRunner:
                         "execution_time_ms": result.metrics.execution_time_ms
                     },
                     "intermediate_outputs": result.intermediate_outputs,
+                    "reflection": reflection,
                 },
                 "conversation_log": conversation_log,
+                "reflection_log": reflection_log,
                 "timestamp": datetime.now().isoformat()
             }
             

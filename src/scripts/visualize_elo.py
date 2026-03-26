@@ -56,6 +56,7 @@ _setup_cjk_font()
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.lines import Line2D
+from numpy.typing import ArrayLike
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,12 @@ MODEL_ELO: dict[str, Optional[float]] = {
     "gemini-2.0-flash":           1354,   # Gemini 2.0 Flash
     "gemini-2.0-flash-lite":      1329,   # Gemini 2.0 Flash-Lite（约数）
     "gemini-2.5-flash-lite":      1368,   # 
+    "gemini-3-flash":             1475,   # 
+    "gemini-3-flash-preview":     1475,   # Same family as gemini-3-flash
+    "gemini-3-pro":               1486,   # 
+    "gemini-3-pro-preview":       1486,   # Same family as gemini-3-pro
+    "gemini-3.1-pro":             1493,   # 
+    "gemini-3.1-pro-preview":     1493,   # Same family as gemini-3.1-pro
     "gemini-3.1-flash-lite-preview": 1426,  # 
 
     # ── LongCat ──────────────────────────────────────────────
@@ -135,7 +142,11 @@ LABEL_X_OFFSET_CENTER_PT = 10
 # ELO 换算
 # ============================================================
 
-def accuracy_to_perf_elo(accuracy: float, base: float = PERF_ELO_BASE, scale: float = PERF_ELO_SCALE) -> float:
+def accuracy_to_perf_elo(
+    accuracy: ArrayLike,
+    base: float = PERF_ELO_BASE,
+    scale: float = PERF_ELO_SCALE,
+) -> float | np.ndarray:
     """
     将执行准确率换算为 NL2SQL-ELO 得分。
 
@@ -158,7 +169,11 @@ def accuracy_to_perf_elo(accuracy: float, base: float = PERF_ELO_BASE, scale: fl
     return perf_elo
 
 
-def perf_elo_to_accuracy(perf_elo, base: float = PERF_ELO_BASE, scale: float = PERF_ELO_SCALE):
+def perf_elo_to_accuracy(
+    perf_elo: ArrayLike,
+    base: float = PERF_ELO_BASE,
+    scale: float = PERF_ELO_SCALE,
+) -> float | np.ndarray:
     """将 NL2SQL-ELO 反换算为执行准确率。支持标量和 numpy 数组。"""
     perf_elo_arr = np.asarray(perf_elo, dtype=float)
     odds = np.power(10.0, (perf_elo_arr - base) / scale)
@@ -366,6 +381,7 @@ def build_demo_data() -> list[dict]:
 def build_chart_data(
     results: list[dict],
     dataset_filter: Optional[str] = None,
+    strategy_filters: Optional[list[str]] = None,
 ) -> tuple[dict, dict]:
     """
     从实验结果列表构建图表数据。
@@ -382,6 +398,13 @@ def build_chart_data(
         if not filtered:
             # 宽松匹配，允许数据集字段为空时不过滤
             filtered = results
+
+    if strategy_filters:
+        strategy_filter_set = {strategy.lower() for strategy in strategy_filters}
+        filtered = [
+            r for r in filtered
+            if r.get("strategy", "").lower() in strategy_filter_set
+        ]
 
     # 按 (model, strategy) 聚合，计算平均准确率（如有多个数据集）
     acc_map: dict[tuple[str, str], list[float]] = {}
@@ -429,7 +452,7 @@ def build_chart_data(
         if model not in model_elo_map:
             continue  # 跳过 ELO 未知的模型
         x = model_elo_map[model]
-        y = accuracy_to_perf_elo(sum(accs) / len(accs))
+        y = float(accuracy_to_perf_elo(sum(accs) / len(accs)))
         strategy_data.setdefault(strategy, []).append((x, y, model))
 
     # 对每条策略线按 x（模型 ELO）升序排列
@@ -570,7 +593,13 @@ def plot_elo_chart(
         ax.set_xlim(min(x_ticks) - margin, max(x_ticks) + margin)
 
     # 右侧 Y 轴：使用真实的函数映射，保证与左轴严格对齐
-    ax2 = ax.secondary_yaxis("right", functions=(perf_elo_to_accuracy, accuracy_to_perf_elo))
+    ax2 = ax.secondary_yaxis(
+        "right",
+        functions=(
+            lambda values: perf_elo_to_accuracy(values),
+            lambda values: accuracy_to_perf_elo(values),
+        ),
+    )
     y_min, y_max = ax.get_ylim()
     visible_acc_min = perf_elo_to_accuracy(y_min)
     visible_acc_max = perf_elo_to_accuracy(y_max)
@@ -625,6 +654,12 @@ def main() -> None:
         help="只使用指定数据集的结果（如 spider、bird、cosql）",
     )
     parser.add_argument(
+        "--strategies",
+        nargs="+",
+        default=None,
+        help="只绘制指定策略（如 baseline_direct workflow agent_heuristic）",
+    )
+    parser.add_argument(
         "--title",
         metavar="TITLE",
         default=None,
@@ -670,7 +705,11 @@ def main() -> None:
 
     # 构建图表数据
     try:
-        strategy_data, model_elo_map = build_chart_data(results, dataset_filter=args.dataset)
+        strategy_data, model_elo_map = build_chart_data(
+            results,
+            dataset_filter=args.dataset,
+            strategy_filters=args.strategies,
+        )
     except ValueError as e:
         print(f"Error: {e}")
         sys.exit(1)

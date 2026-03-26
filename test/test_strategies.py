@@ -235,11 +235,22 @@ class TestPromptBuilder:
             schema=self.schema_str,
             question="How many users are there?",
         )
+        assert "get_schema" in system_prompt
+        assert "profile_column" in system_prompt
         assert "execute_sql" in system_prompt
-        assert "inspect_values" in system_prompt
         assert "final_answer" in system_prompt
-        assert "JSON" in system_prompt
+        assert "STANDARD OPERATING PROCEDURE" in system_prompt
+        assert "must execute the exact candidate SQL" in system_prompt
+        assert "silently run this self-check list" in system_prompt
+        assert "Begin your investigation" in user_prompt
         assert "How many users are there?" in user_prompt
+
+    def test_build_agent_pre_final_check_prompt(self):
+        """Test agent pre-final-check prompt building."""
+        prompt = PromptBuilder.build_agent_pre_final_check_prompt("SELECT COUNT(*) FROM users")
+        assert "PRE_FINAL_CHECK" in prompt
+        assert "SELECT COUNT(*) FROM users" in prompt
+        assert "repeat the exact same final_answer JSON" in prompt
 
     def test_build_agent_tool_result_prompt(self):
         """Test agent tool result prompt building."""
@@ -430,6 +441,18 @@ class TestAgentToolCallParser:
         result = self.agent._parse_tool_call(response)
         assert result is None
 
+    def test_parse_multiple_json_tool_calls(self):
+        """Parse multiple tool calls from one response without dropping extras."""
+        response = (
+            '{"tool":"execute_sql","arguments":{"query":"SELECT 1"}} '
+            'refinement item: '
+            '{"tool":"final_answer","arguments":{"sql":"SELECT 1"}}'
+        )
+        result = self.agent._parse_tool_calls(response)
+        assert len(result) == 2
+        assert result[0]["tool"] == "execute_sql"
+        assert result[1]["tool"] == "final_answer"
+
     def test_parse_sql_without_tool_returns_none(self):
         """Return None when text is SQL (not a tool call JSON)."""
         response = "SELECT COUNT(*) FROM users"
@@ -452,6 +475,367 @@ class TestAgentToolCallParser:
         }
         result = self.agent._canonicalize_tool_call(payload)
         assert result == '{"tool":"execute_sql","arguments":{"query":"SELECT 1"}}'
+
+
+class TestAgentStrategyExecution:
+    """Test agent strategy execution safeguards."""
+
+    def test_final_answer_is_auto_validated_before_accept(self):
+        from src.strategies.agent import AgentStrategy
+
+        schema = SchemaInfo(
+            db_id="test_db",
+            tables=[
+                TableInfo(
+                    "users",
+                    [
+                        ColumnInfo("id", "number", True),
+                    ],
+                )
+            ],
+            foreign_keys=[],
+        )
+        sample = Sample(
+            dataset="spider",
+            sample_id="agent_test_001",
+            db_id="test_db",
+            question="How many users are there?",
+            gold_sql="SELECT COUNT(*) FROM users",
+            schema=schema,
+            db_path=":memory:",
+        )
+
+        class FakeLLM:
+            def __init__(self):
+                self.responses = [
+                    '{"tool":"final_answer","arguments":{"sql":"SELECT COUNT(*) FROM users"}}',
+                    '{"tool":"final_answer","arguments":{"sql":"SELECT COUNT(*) FROM users"}}',
+                    '{"tool":"final_answer","arguments":{"sql":"SELECT COUNT(*) FROM users"}}',
+                ]
+                self.last_usage = None
+
+            def call_chat(self, messages, temperature=0.0):
+                return self.responses.pop(0)
+
+        strategy = AgentStrategy(config={})
+        strategy._tool_execute_sql = lambda query, db_path: "Columns: COUNT(*)\n5"
+
+        metrics = StrategyMetrics()
+        sql, intermediate = strategy._execute_strategy(sample, FakeLLM(), {}, metrics)
+
+        assert sql == "SELECT COUNT(*) FROM users"
+        assert intermediate["steps"][0]["type"] == "execute_sql"
+        assert intermediate["steps"][0]["auto_validation"] is True
+        assert intermediate["steps"][1]["type"] == "pre_final_check"
+        assert intermediate["steps"][2]["type"] == "final_answer"
+
+    def test_multiple_actions_in_single_response_are_consumed_sequentially(self):
+        from src.strategies.agent import AgentStrategy
+
+        schema = SchemaInfo(
+            db_id="test_db",
+            tables=[
+                TableInfo(
+                    "users",
+                    [
+                        ColumnInfo("id", "number", True),
+                    ],
+                )
+            ],
+            foreign_keys=[],
+        )
+        sample = Sample(
+            dataset="spider",
+            sample_id="agent_test_002",
+            db_id="test_db",
+            question="How many users are there?",
+            gold_sql="SELECT COUNT(*) FROM users",
+            schema=schema,
+            db_path=":memory:",
+        )
+
+        class FakeLLM:
+            last_usage = None
+
+            @staticmethod
+            def call_chat(messages, temperature=0.0):
+                return (
+                    '{"tool":"execute_sql","arguments":{"query":"SELECT COUNT(*) FROM users"}} '
+                    'refinement item: '
+                    '{"tool":"final_answer","arguments":{"sql":"SELECT COUNT(*) FROM users"}}'
+                )
+
+        strategy = AgentStrategy(config={})
+        strategy._tool_execute_sql = lambda query, db_path: "Columns: COUNT(*)\n5"
+
+        metrics = StrategyMetrics()
+        sql, intermediate = strategy._execute_strategy(sample, FakeLLM(), {}, metrics)
+
+        assert sql == "SELECT COUNT(*) FROM users"
+        assert [step["type"] for step in intermediate["steps"]] == [
+            "execute_sql",
+            "pre_final_check",
+            "execute_sql",
+            "final_answer",
+        ]
+        assert intermediate["steps"][0]["query"] == "SELECT COUNT(*) FROM users"
+        assert intermediate["steps"][3]["validated"] is True
+
+    def test_debug_reflect_on_error_uses_tools_and_returns_explanation(self):
+        from src.strategies.agent import AgentStrategy
+
+        sample = Sample(
+            dataset="spider",
+            sample_id="agent_test_003",
+            db_id="test_db",
+            question="How many users are there?",
+            gold_sql="SELECT COUNT(*) FROM users",
+            schema=SchemaInfo(
+                db_id="test_db",
+                tables=[TableInfo("users", [ColumnInfo("id", "number", True)])],
+                foreign_keys=[],
+            ),
+            db_path=":memory:",
+        )
+
+        class FakeLLM:
+            def __init__(self):
+                self.responses = [
+                    '{"tool":"execute_sql","arguments":{"query":"SELECT COUNT(*) FROM users"}}',
+                    '{"tool":"final_reflection","arguments":{"explanation":"The previous SQL used the wrong aggregation target."}}',
+                ]
+                self.last_usage = None
+
+            def call_chat(self, messages, temperature=0.0):
+                return self.responses.pop(0)
+
+            def log_tool_call(self, tool_name, args, result):
+                pass
+
+        strategy = AgentStrategy(config={})
+        strategy._tool_execute_sql = lambda query, db_path: '{"status":"success","error_message":null,"columns":["count"],"rows":[[5]],"row_count":1,"truncated":false}'
+
+        reflection = strategy.debug_reflect_on_error(
+            sample=sample,
+            llm_client=FakeLLM(),
+            strategy_config={"strategies": {"agent_heuristic": {"enable_debug_reflection": True}}},
+            predicted_sql="SELECT id FROM users",
+            evaluation_error="Predicted SQL execution error: wrong result",
+        )
+
+        assert reflection is not None
+        assert reflection["explanation"] == "The previous SQL used the wrong aggregation target."
+        assert [step["type"] for step in reflection["steps"]] == ["execute_sql", "final_reflection"]
+
+    def test_debug_reflect_on_error_forces_closeout_after_step_limit(self):
+        from src.strategies.agent import AgentStrategy
+
+        sample = Sample(
+            dataset="spider",
+            sample_id="agent_test_004",
+            db_id="test_db",
+            question="How many users are there?",
+            gold_sql="SELECT COUNT(*) FROM users",
+            schema=SchemaInfo(
+                db_id="test_db",
+                tables=[TableInfo("users", [ColumnInfo("id", "number", True)])],
+                foreign_keys=[],
+            ),
+            db_path=":memory:",
+        )
+
+        class FakeLLM:
+            def __init__(self):
+                self.responses = [
+                    '{"tool":"execute_sql","arguments":{"query":"SELECT COUNT(*) FROM users"}}',
+                    '{"tool":"final_reflection","arguments":{"explanation":"The previous SQL selected IDs instead of the requested aggregate."}}',
+                ]
+                self.last_usage = None
+
+            def call_chat(self, messages, temperature=0.0):
+                return self.responses.pop(0)
+
+            def log_tool_call(self, tool_name, args, result):
+                pass
+
+        strategy = AgentStrategy(config={})
+        strategy._tool_execute_sql = lambda query, db_path: '{"status":"success","error_message":null,"columns":["count"],"rows":[[5]],"row_count":1,"truncated":false}'
+
+        reflection = strategy.debug_reflect_on_error(
+            sample=sample,
+            llm_client=FakeLLM(),
+            strategy_config={"strategies": {"agent_heuristic": {"enable_debug_reflection": True, "debug_reflection_max_steps": 1}}},
+            predicted_sql="SELECT id FROM users",
+            evaluation_error="wrong result",
+        )
+
+        assert reflection is not None
+        assert reflection["explanation"] == "The previous SQL selected IDs instead of the requested aggregate."
+        assert reflection["steps"][0]["type"] == "execute_sql"
+        assert reflection["steps"][1]["type"] == "final_reflection"
+        assert reflection["steps"][1]["forced_closeout"] is True
+
+    def test_debug_reflect_on_error_retries_forced_closeout_after_wrong_tool(self):
+        from src.strategies.agent import AgentStrategy
+
+        sample = Sample(
+            dataset="spider",
+            sample_id="agent_test_005",
+            db_id="test_db",
+            question="How many users are there?",
+            gold_sql="SELECT COUNT(*) FROM users",
+            schema=SchemaInfo(
+                db_id="test_db",
+                tables=[TableInfo("users", [ColumnInfo("id", "number", True)])],
+                foreign_keys=[],
+            ),
+            db_path=":memory:",
+        )
+
+        class FakeLLM:
+            def __init__(self):
+                self.responses = [
+                    '{"tool":"execute_sql","arguments":{"query":"SELECT COUNT(*) FROM users"}}',
+                    '{"tool":"execute_sql","arguments":{"query":"SELECT id FROM users"}}',
+                    '{"tool":"final_reflection","arguments":{"explanation":"The previous SQL returned IDs instead of the requested count."}}',
+                ]
+                self.last_usage = None
+
+            def call_chat(self, messages, temperature=0.0):
+                return self.responses.pop(0)
+
+            def log_tool_call(self, tool_name, args, result):
+                pass
+
+        strategy = AgentStrategy(config={})
+        strategy._tool_execute_sql = lambda query, db_path: '{"status":"success","error_message":null,"columns":["count"],"rows":[[5]],"row_count":1,"truncated":false}'
+
+        reflection = strategy.debug_reflect_on_error(
+            sample=sample,
+            llm_client=FakeLLM(),
+            strategy_config={"strategies": {"agent_heuristic": {"enable_debug_reflection": True, "debug_reflection_max_steps": 1}}},
+            predicted_sql="SELECT id FROM users",
+            evaluation_error="wrong result",
+        )
+
+        assert reflection is not None
+        assert reflection["explanation"] == "The previous SQL returned IDs instead of the requested count."
+        assert reflection["steps"][1]["type"] == "final_reflection"
+        assert reflection["steps"][1]["forced_closeout"] is True
+
+
+class TestAgentToolImplementations:
+    """Test concrete tool helpers used by agent_heuristic."""
+
+    def setup_method(self):
+        from src.strategies.agent import AgentStrategy
+
+        self.strategy = AgentStrategy(config={})
+        self.sample = Sample(
+            dataset="spider",
+            sample_id="tool_test_001",
+            db_id="test_db",
+            question="How many users are there?",
+            gold_sql="SELECT COUNT(*) FROM users",
+            schema=SchemaInfo(
+                db_id="test_db",
+                tables=[
+                    TableInfo(
+                        "users",
+                        [
+                            ColumnInfo("id", "number", True),
+                            ColumnInfo("gender", "text", False),
+                        ],
+                    ),
+                    TableInfo(
+                        "orders",
+                        [
+                            ColumnInfo("id", "number", True),
+                            ColumnInfo("user_id", "number", False),
+                        ],
+                    ),
+                ],
+                foreign_keys=[("orders", "user_id", "users", "id")],
+            ),
+            db_path=":memory:",
+        )
+
+    def test_serialize_table_map_only_lists_tables_and_foreign_keys(self):
+        schema_map = self.strategy._serialize_table_map(self.sample)
+        assert "Tables:" in schema_map
+        assert "- users" in schema_map
+        assert "- orders" in schema_map
+        assert "orders.user_id -> users.id" in schema_map
+        assert "gender" not in schema_map
+
+    def test_tool_get_schema_returns_structured_json(self):
+        import json
+
+        payload = json.loads(self.strategy._tool_get_schema(["users"], self.sample))
+        assert payload["status"] == "success"
+        assert "users" in payload["tables_info"]
+        assert "CREATE TABLE users" in payload["tables_info"]["users"]
+
+    def test_tool_execute_sql_returns_structured_json(self):
+        import json
+
+        self.strategy._tool_execute_sql = self.strategy._tool_execute_sql
+        with pytest.MonkeyPatch.context() as mp:
+            from src.data_loader import db_connector
+
+            class FakeConnector:
+                def __init__(self, db_path):
+                    self.db_path = db_path
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False
+
+                def execute(self, query, timeout=10):
+                    return [("Engineering", 45)], ["department_name", "employee_count"]
+
+            mp.setattr(db_connector, "DBConnector", FakeConnector)
+            payload = json.loads(self.strategy._tool_execute_sql("SELECT 1", ":memory:"))
+
+        assert payload["status"] == "success"
+        assert payload["columns"] == ["department_name", "employee_count"]
+        assert payload["rows"] == [["Engineering", 45]]
+        assert payload["result_shape"]["shape_label"] == "single_row"
+        assert payload["duplicate_summary"]["possible_join_expansion"] is False
+        assert payload["hints"]
+
+    def test_tool_profile_column_returns_distribution_json(self, tmp_path):
+        import json
+        import sqlite3
+
+        db_path = tmp_path / "profile_test.db"
+        with sqlite3.connect(db_path) as con:
+            con.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, gender TEXT)")
+            con.executemany(
+                "INSERT INTO users (gender) VALUES (?)",
+                [("Male",), ("Female",), ("Male",)],
+            )
+
+        sample = Sample(
+            dataset="spider",
+            sample_id="tool_test_002",
+            db_id="test_db",
+            question="Profile users.gender",
+            gold_sql="SELECT 1",
+            schema=self.sample.schema,
+            db_path=str(db_path),
+        )
+        payload = json.loads(
+            self.strategy._tool_profile_column("users", "gender", str(db_path), sample)
+        )
+
+        assert payload["status"] == "success"
+        assert payload["data_type"] == "TEXT"
+        assert payload["total_rows"] == 3
+        assert payload["distinct_values"] == 2
+        assert payload["top_values"][0].startswith("Male")
 
 
 class TestWorkflowStrategyHelpers:
@@ -674,22 +1058,60 @@ class TestMultiRoleAgentHelpers:
 
     def test_parse_selector_output_valid(self):
         """Selector output with tables and columns extracts a reduced schema."""
+        from src.data_loader.models import ColumnInfo, TableInfo, SchemaInfo, Sample
+
+        sample = Sample(
+            dataset="spider",
+            sample_id="selector_001",
+            db_id="test_db",
+            question="How much did users order?",
+            gold_sql="SELECT 1",
+            schema=SchemaInfo(
+                db_id="test_db",
+                tables=[
+                    TableInfo("users", [ColumnInfo("id", "number", True)]),
+                    TableInfo("orders", [ColumnInfo("amount", "number", False)]),
+                    TableInfo("products", [ColumnInfo("name", "text", False)]),
+                ],
+                foreign_keys=[("users", "id", "orders", "user_id")],
+            ),
+            db_path=":memory:",
+        )
         response = (
             "Selected Tables: [users, orders]\n"
             "Selected Columns: [users.id, orders.amount]\n"
             "Reasoning: needed for join."
         )
-        result = self.agent._parse_selector_output(response, "FULL SCHEMA")
+        result = self.agent._parse_selector_output(response, sample)
         assert "users" in result
         assert "orders" in result
-        assert "FULL SCHEMA" in result
+        assert "products" not in result
 
     def test_parse_selector_output_fallback(self):
         """Selector output without tables falls back to full schema."""
-        result = self.agent._parse_selector_output(
-            "I cannot determine the tables.", "FULL SCHEMA"
+        from src.data_loader.models import ColumnInfo, TableInfo, SchemaInfo, Sample
+
+        sample = Sample(
+            dataset="spider",
+            sample_id="selector_002",
+            db_id="test_db",
+            question="How much did users order?",
+            gold_sql="SELECT 1",
+            schema=SchemaInfo(
+                db_id="test_db",
+                tables=[
+                    TableInfo("users", [ColumnInfo("id", "number", True)]),
+                    TableInfo("orders", [ColumnInfo("amount", "number", False)]),
+                ],
+                foreign_keys=[],
+            ),
+            db_path=":memory:",
         )
-        assert result == "FULL SCHEMA"
+        result = self.agent._parse_selector_output(
+            "I cannot determine the tables.", sample
+        )
+        assert "users" in result
+        assert "orders" in result
 
     def test_build_table_list(self):
         """Table list contains all table names."""

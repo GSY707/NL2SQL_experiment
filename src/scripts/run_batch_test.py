@@ -50,6 +50,8 @@ logger = logging.getLogger(__name__)
 #   Gemini        | gemini-2.0-flash-lite           | Vertex AI
 #   Gemini        | gemini-2.0-flash                | Vertex AI
 #   Gemini        | gemini-2.5-flash-lite           | Vertex AI
+#   Gemini        | gemini-3-flash-preview          | Vertex AI, verified working
+#   Gemini        | gemini-3-pro-preview            | Vertex AI, verified working
 #   Gemini        | gemini-3.1-flash-lite-preview   | Vertex AI
 #   LongCat       | LongCat-Flash-Lite              |
 #   LongCat       | LongCat-Flash-Chat              |
@@ -88,6 +90,23 @@ PROVIDER_CONCURRENCY = {
     "vectorengine": 10,
     "gemini":        3,   # Vertex AI free-tier rate limit is strict
 }
+
+# Fine-grained model ceilings used when a provider contains models with very
+# different quota behavior. These limits take precedence over PROVIDER_CONCURRENCY.
+MODEL_CONCURRENCY = {
+    "gemini-3-flash-preview": 1,
+    "gemini-3-pro-preview": 1,
+    "gemini-3.1-flash-lite-preview": 2,
+    "gemini-2.5-flash-lite": 2,
+    "gemini-2.0-flash": 2,
+    "gemini-2.0-flash-lite": 3,
+    "deepseek-chat": 8,
+    "longcat-flash-lite": 8,
+    "longcat-flash-chat": 8,
+    "longcat-flash-thinking": 4,
+    "longcat-flash-thinking-2601": 4,
+    "gpt-4o-mini": 10,
+}
 # Batch mode multiplier (capped by provider ceiling to avoid 429s)
 BATCH_CONCURRENCY_MULTIPLIER = 1.5
 
@@ -107,10 +126,25 @@ def get_provider(model_name: str) -> str:
 
 def get_concurrency_group(model_name: str) -> str:
     """Return the concurrency group key for a model."""
+    normalized_model = model_name.lower()
+    if normalized_model in MODEL_CONCURRENCY:
+        return f"model::{normalized_model}"
+
     provider = get_provider(model_name)
     if provider == "gemini":
-        return f"gemini::{model_name}"
+        return f"gemini::{normalized_model}"
     return provider
+
+
+def get_concurrency_limit(model_name: str, batch_mode: bool) -> int:
+    """Resolve the per-model or per-provider concurrency limit."""
+    normalized_model = model_name.lower()
+    provider = get_provider(model_name)
+    base_limit = MODEL_CONCURRENCY.get(normalized_model, PROVIDER_CONCURRENCY.get(provider, 3))
+
+    if batch_mode:
+        return max(1, min(int(base_limit * BATCH_CONCURRENCY_MULTIPLIER), 15))
+    return max(1, base_limit)
 
 
 def run_single_experiment(
@@ -439,17 +473,26 @@ def main():
             logging.getLogger(noisy_logger).setLevel(logging.WARNING)
 
     # Determine per-provider concurrency
-    if args.batch:
-        provider_limits = {
-            p: min(int(v * BATCH_CONCURRENCY_MULTIPLIER), 15)
-            for p, v in PROVIDER_CONCURRENCY.items()
-        }
-    else:
-        provider_limits = dict(PROVIDER_CONCURRENCY)
+    provider_limits = {
+        provider: get_concurrency_limit(next_model, args.batch)
+        for provider in PROVIDER_CONCURRENCY
+        for next_model in models
+        if get_provider(next_model) == provider
+    }
+    provider_limits.update({
+        provider: max(
+            get_concurrency_limit(model, args.batch)
+            for model in models
+            if get_provider(model) == provider
+        )
+        for provider in {get_provider(model) for model in models}
+    })
+
+    model_limits = {model: get_concurrency_limit(model, args.batch) for model in models}
 
     max_workers = args.max_workers or max(
         len(models) * len(strategies),
-        sum(provider_limits.get(get_provider(m), 3) for m in models),
+        sum(model_limits.values()),
     )
 
     total_experiments = len(datasets) * len(models) * len(strategies)
@@ -460,7 +503,8 @@ def main():
     print(f"Samples per difficulty: {args.samples}")
     print(f"Difficulties: {difficulties if difficulties else 'all'}")
     print(f"Total experiments: {total_experiments}")
-    print(f"Per-provider concurrency: {provider_limits}")
+    print(f"Per-provider concurrency ceilings: {provider_limits}")
+    print(f"Per-model concurrency: {model_limits}")
     print(f"Max workers: {max_workers}")
     print(f"Batch mode: {'ON' if args.batch else 'OFF'}")
     print(f"Resume mode: {'ON' if args.resume else 'OFF (force rerun)'}")
@@ -486,6 +530,15 @@ def main():
     concurrency_groups = {get_concurrency_group(m) for m in models}
     concurrency_semaphores = {}
     for group in concurrency_groups:
+        if group.startswith("model::"):
+            model_name = group.split("::", 1)[1]
+            concurrency_semaphores[group] = threading.Semaphore(MODEL_CONCURRENCY.get(model_name, 1 if args.batch else 1))
+            if args.batch:
+                concurrency_semaphores[group] = threading.Semaphore(get_concurrency_limit(model_name, True))
+            else:
+                concurrency_semaphores[group] = threading.Semaphore(get_concurrency_limit(model_name, False))
+            continue
+
         provider = group.split("::", 1)[0]
         concurrency_semaphores[group] = threading.Semaphore(provider_limits.get(provider, 3))
 

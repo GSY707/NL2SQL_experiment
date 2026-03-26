@@ -2,7 +2,12 @@
 Unit tests for Evaluator module.
 """
 
+import json
+from pathlib import Path
+
 import pytest
+from src.data_loader.models import ColumnInfo, TableInfo, SchemaInfo, Sample
+from src.evaluator.evaluator import Evaluator
 from src.evaluator.models import EvalResult, EvaluationSummary
 
 
@@ -122,6 +127,63 @@ class TestEvaluationLogic:
                 assert accuracy == 0.0
             elif diff == "hard":
                 assert accuracy == 0.5
+
+
+class TestEvaluatorFromLog:
+    """Test evaluator behavior on log files."""
+
+    def test_evaluate_from_log_uses_last_record_per_sample(self, tmp_path, monkeypatch):
+        sample = Sample(
+            dataset="spider",
+            sample_id="dup_001",
+            db_id="test_db",
+            question="How many users are there?",
+            gold_sql="SELECT COUNT(*) FROM users",
+            schema=SchemaInfo(
+                db_id="test_db",
+                tables=[TableInfo("users", [ColumnInfo("id", "number", True)])],
+                foreign_keys=[],
+            ),
+            db_path=":memory:",
+            difficulty="extra",
+        )
+
+        log_path = tmp_path / "duplicate.jsonl"
+        records = [
+            {
+                "dataset": "spider",
+                "strategy": "baseline_direct",
+                "model": "gemini-3-flash-preview",
+                "sample_id": "dup_001",
+                "output": {"predicted_sql": "SELECT id FROM users"},
+            },
+            {
+                "dataset": "spider",
+                "strategy": "baseline_direct",
+                "model": "gemini-3-flash-preview",
+                "sample_id": "dup_001",
+                "output": {"predicted_sql": "SELECT COUNT(*) FROM users"},
+            },
+        ]
+        log_path.write_text("\n".join(json.dumps(record) for record in records), encoding="utf-8")
+
+        class FakeAdapter:
+            @staticmethod
+            def evaluate_single(**kwargs):
+                return EvalResult(
+                    sample_id=kwargs["sample_id"],
+                    execution_match=kwargs["pred_sql"] == "SELECT COUNT(*) FROM users",
+                    exact_match=kwargs["pred_sql"] == "SELECT COUNT(*) FROM users",
+                )
+
+        evaluator = Evaluator({"data": {"spider": {}}})
+        monkeypatch.setattr(evaluator, "_get_adapter", lambda dataset: FakeAdapter())
+
+        summary = evaluator.evaluate_from_log(str(log_path), [sample])
+
+        assert summary.total_samples == 1
+        assert summary.evaluated_samples == 1
+        assert summary.execution_accuracy == 1.0
 
 
 if __name__ == "__main__":

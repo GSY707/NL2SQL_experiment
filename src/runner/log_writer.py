@@ -15,6 +15,21 @@ logger = logging.getLogger(__name__)
 
 class LogWriter:
     """Writes experiment logs to JSONL format."""
+
+    @staticmethod
+    def _is_successful_record(record: dict[str, Any]) -> bool:
+        """Return True only for records that produced a resumable SQL result."""
+        output = record.get("output", {})
+        status = output.get("status", record.get("status"))
+        predicted_sql = output.get("predicted_sql", record.get("predicted_sql"))
+
+        if status != "success":
+            return False
+        if predicted_sql is None:
+            return False
+        if isinstance(predicted_sql, str) and not predicted_sql.strip():
+            return False
+        return True
     
     def __init__(self, log_dir: str):
         """
@@ -61,18 +76,18 @@ class LogWriter:
     
     def read_completed_ids(self, log_path: str) -> set[str]:
         """
-        Read completed sample IDs from log file.
+        Read successfully completed sample IDs from log file.
         
         Args:
             log_path: Path to log file
             
         Returns:
-            Set of completed sample IDs
+            Set of sample IDs with successful SQL output
         """
         if not os.path.exists(log_path):
             return set()
         
-        completed = {}  # sample_id -> line_number
+        completed = set()
         with open(log_path, "r", encoding="utf-8") as f:
             for line_no, line in enumerate(f, 1):
                 line = line.strip()
@@ -81,10 +96,10 @@ class LogWriter:
                 try:
                     record = json.loads(line)
                     sample_id = record.get("sample_id")
-                    if sample_id:
-                        completed[sample_id] = line_no
+                    if sample_id and self._is_successful_record(record):
+                        completed.add(sample_id)
                 except json.JSONDecodeError as e:
                     logger.warning(f"Corrupted line {line_no} in {log_path}: {e}")
                     continue
         
-        return set(completed.keys())
+        return completed
