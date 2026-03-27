@@ -1144,10 +1144,11 @@ class TestUnifiedLLMClientConversationLog:
 
     def setup_method(self):
         """Ensure class-level disabled state is clean before each test."""
-        from src.common.llm_client import UnifiedLLMClient
-        UnifiedLLMClient._permanently_disabled_models.clear()
-        UnifiedLLMClient._temporarily_disabled_providers.clear()
-        UnifiedLLMClient._temporarily_disabled_models.clear()
+        from src.common.error_handler import ProviderErrorHandler
+        ProviderErrorHandler._permanently_disabled_models.clear()
+        ProviderErrorHandler._temporarily_disabled_providers.clear()
+        ProviderErrorHandler._temporarily_disabled_models.clear()
+        ProviderErrorHandler._temporarily_disabled_provider_models.clear()
 
     def _make_client(self, model="gpt-4o-mini"):
         from src.common.llm_client import UnifiedLLMClient
@@ -1243,68 +1244,62 @@ class TestUnifiedLLMClientConversationLog:
 
     def test_permanently_disabled_raises(self):
         """A permanently disabled model raises RuntimeError on the next call."""
-        from src.common.llm_client import UnifiedLLMClient
-        UnifiedLLMClient._permanently_disabled_models.add("gpt-4o-mini")
+        from src.common.error_handler import ProviderErrorHandler
+        ProviderErrorHandler._permanently_disabled_models.add("gpt-4o-mini")
         client = self._make_client("gpt-4o-mini")
         with pytest.raises(RuntimeError, match="permanently disabled"):
-            client._check_provider_available("vectorengine", "gpt-4o-mini")
+            ProviderErrorHandler.check_provider_available("vectorengine", "gpt-4o-mini")
 
     def test_temporarily_disabled_raises_during_cooldown(self):
         """A temporarily disabled provider raises RuntimeError before the cooldown expires."""
-        from src.common.llm_client import UnifiedLLMClient
-        UnifiedLLMClient._temporarily_disabled_providers["deepseek"] = time.monotonic() + 90
+        from src.common.error_handler import ProviderErrorHandler
+        ProviderErrorHandler._temporarily_disabled_providers["deepseek"] = time.monotonic() + 90
         client = self._make_client("deepseek-v3")
         with pytest.raises(RuntimeError, match="temporarily disabled"):
-            client._check_provider_available("deepseek", "deepseek-v3")
+            ProviderErrorHandler.check_provider_available("deepseek", "deepseek-v3")
 
     def test_temporarily_disabled_re_enables_after_expiry(self):
         """A temporarily disabled provider is re-enabled once its cooldown expires."""
-        from src.common.llm_client import UnifiedLLMClient
+        from src.common.error_handler import ProviderErrorHandler
         # Set expiry in the past
-        UnifiedLLMClient._temporarily_disabled_providers["deepseek"] = time.monotonic() - 1
+        ProviderErrorHandler._temporarily_disabled_providers["deepseek"] = time.monotonic() - 1
         client = self._make_client("deepseek-v3")
         # Should NOT raise — and the entry should be cleaned up
-        client._check_provider_available("deepseek", "deepseek-v3")
-        assert "deepseek" not in UnifiedLLMClient._temporarily_disabled_providers
+        ProviderErrorHandler.check_provider_available("deepseek", "deepseek-v3")
+        assert "deepseek" not in ProviderErrorHandler._temporarily_disabled_providers
 
     def test_handle_api_error_quota_permanently_disables(self):
         """Quota-exceeded errors permanently disable the model."""
-        from src.common.llm_client import UnifiedLLMClient
-        client = self._make_client("gpt-4o-mini")
+        from src.common.error_handler import ProviderErrorHandler
         error = RuntimeError("quota exceeded for this model")
-        client._handle_api_error("vectorengine", "gpt-4o-mini", error)
-        assert "gpt-4o-mini" in UnifiedLLMClient._permanently_disabled_models
+        ProviderErrorHandler.handle_api_error("vectorengine", "gpt-4o-mini", error)
+        assert "gpt-4o-mini" in ProviderErrorHandler._permanently_disabled_models
 
     def test_handle_api_error_model_not_found_permanently_disables(self):
         """'Model not found' errors permanently disable the model."""
-        from src.common.llm_client import UnifiedLLMClient
-        client = self._make_client("gpt-4o-mini")
+        from src.common.error_handler import ProviderErrorHandler
         error = RuntimeError("The model 'xyz' does not exist")
-        client._handle_api_error("vectorengine", "gpt-4o-mini", error)
-        assert "gpt-4o-mini" in UnifiedLLMClient._permanently_disabled_models
+        ProviderErrorHandler.handle_api_error("vectorengine", "gpt-4o-mini", error)
+        assert "gpt-4o-mini" in ProviderErrorHandler._permanently_disabled_models
 
     def test_handle_api_error_rate_limit_temporarily_disables(self):
-        """Rate-limit errors temporarily disable the provider for 90 s."""
-        from src.common.llm_client import UnifiedLLMClient, _TEMP_DISABLE_SECONDS
-        client = self._make_client("deepseek-v3")
+        """Rate-limit errors temporarily disable the provider/model."""
+        from src.common.error_handler import ProviderErrorHandler
         error = RuntimeError("rate limit exceeded: too many requests")
-        client._handle_api_error("deepseek", "deepseek-v3", error)
-        assert "deepseek" in UnifiedLLMClient._temporarily_disabled_providers
-        remaining = UnifiedLLMClient._temporarily_disabled_providers["deepseek"] - time.monotonic()
-        assert 0 < remaining <= _TEMP_DISABLE_SECONDS
+        ProviderErrorHandler.handle_api_error("deepseek", "deepseek-v3", error)
+        assert ("deepseek", "deepseek-v3") in ProviderErrorHandler._temporarily_disabled_provider_models
 
     def test_handle_api_error_generic_temporarily_disables(self):
-        """Generic API errors temporarily disable the model for 90 s."""
-        from src.common.llm_client import UnifiedLLMClient, _TEMP_DISABLE_SECONDS
-        client = self._make_client("deepseek-v3")
+        """Generic API errors temporarily disable the model."""
+        from src.common.error_handler import ProviderErrorHandler
         error = RuntimeError("connection timeout")
-        client._handle_api_error("deepseek", "deepseek-v3", error)
-        assert "deepseek-v3" in UnifiedLLMClient._temporarily_disabled_models
+        ProviderErrorHandler.handle_api_error("deepseek", "deepseek-v3", error)
+        assert "deepseek-v3" in ProviderErrorHandler._temporarily_disabled_models
 
     def test_call_internal_raises_when_provider_disabled(self):
         """_call_internal raises RuntimeError immediately if model is disabled."""
-        from src.common.llm_client import UnifiedLLMClient
-        UnifiedLLMClient._permanently_disabled_models.add("gpt-4o-mini")
+        from src.common.error_handler import ProviderErrorHandler
+        ProviderErrorHandler._permanently_disabled_models.add("gpt-4o-mini")
         client = self._make_client("gpt-4o-mini")
         with pytest.raises(RuntimeError, match="permanently disabled"):
             client._call_internal([{"role": "user", "content": "hi"}])

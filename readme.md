@@ -379,8 +379,17 @@ python -m pytest test/test_integration.py -v
 
 ```
 src/
-├── common/
-│   └── llm_client.py        # 统一 LLM 客户端（DeepSeek / GPT / Gemini / LongCat）
+├── common/                  # 通用基础设施
+│   ├── llm_client.py        # 统一 LLM 客户端（路由调度 + 公共API）
+│   ├── llm_models.py        # LLMUsage / LLMResponse 数据类
+│   ├── error_handler.py     # 错误分类、重试逻辑、Provider 状态管理
+│   ├── gcloud_auth.py       # Google Cloud / Vertex AI 认证
+│   └── providers/           # LLM 供应商实现
+│       ├── base.py          # Provider 抽象基类
+│       ├── deepseek.py      # DeepSeek
+│       ├── longcat.py       # LongCat（思维链推理支持）
+│       ├── gemini.py        # Gemini（API + Vertex，含 thinking token）
+│       └── vectorengine.py  # VectorEngine（OpenAI 兼容）
 ├── data_loader/             # 数据加载器
 │   ├── models.py            # Sample, SchemaInfo, TableInfo, ColumnInfo
 │   ├── base.py              # 抽象基类
@@ -401,7 +410,13 @@ src/
 │   ├── agent.py             # agent_heuristic
 │   ├── agent_multi_role.py  # agent_multi_role
 │   ├── vanna_strategy.py    # framework_vanna
-│   ├── prompt_builder.py
+│   ├── prompt_builder.py    # Prompt 路由（分发到 prompts/ 子包）
+│   ├── prompts/             # 策略专用 Prompt 构建器
+│   │   ├── baseline.py      # direct / fewshot
+│   │   ├── correction.py    # self_correction / fewshot_pro
+│   │   ├── workflow.py      # 三阶段工作流
+│   │   ├── agent.py         # agent_heuristic（含反思 prompt）
+│   │   └── multi_role.py    # 多角色（selector/decomposer/refiner）
 │   ├── sql_extractor.py
 │   └── factory.py
 ├── evaluator/               # 评估器
@@ -421,8 +436,12 @@ src/
 ├── scripts/                 # 工具脚本
 │   ├── run_batch_test.py    # 批量实验（多供应商并发）
 │   ├── run_vertex_batch_submit.py  # Vertex AI 真批处理
-│   ├── visualize_elo.py     # ELO 评分可视化（支持多文件合并输入）
+│   ├── run_selected_samples.py     # 指定样本 ID 重跑
+│   ├── filter_error_prone_samples.py  # 易错题筛选（≥50% / ≥70%）
 │   ├── merge_reports.py     # 合并多次测试报告（JSON + Markdown）
+│   ├── visualize_elo.py     # ELO 评分可视化（支持多文件合并输入）
+│   ├── plot_sample_error_rates.py  # 样本错误率可视化
+│   ├── analyze_sample_error_concentration.py  # 错误集中度分析
 │   └── download_bird.py     # BIRD 数据集下载
 └── evaluation/              # 集成官方评估脚本
     ├── spider/

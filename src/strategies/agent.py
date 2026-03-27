@@ -139,6 +139,7 @@ class AgentStrategy(BaseStrategyExecutor):
             "metrics": {
                 "total_input_tokens": reflection_metrics.total_input_tokens,
                 "total_output_tokens": reflection_metrics.total_output_tokens,
+                "total_thinking_tokens": reflection_metrics.total_thinking_tokens,
                 "api_calls": reflection_metrics.api_calls,
                 "execution_time_ms": reflection_metrics.execution_time_ms,
             },
@@ -492,6 +493,7 @@ class AgentStrategy(BaseStrategyExecutor):
         if hasattr(llm_client, 'last_usage') and llm_client.last_usage:
             metrics.total_input_tokens += llm_client.last_usage.prompt_tokens
             metrics.total_output_tokens += llm_client.last_usage.completion_tokens
+            metrics.total_thinking_tokens += getattr(llm_client.last_usage, 'thinking_tokens', 0)
         return response if isinstance(response, str) else str(response)
 
     def _parse_tool_call(self, text: str) -> dict[str, Any] | None:

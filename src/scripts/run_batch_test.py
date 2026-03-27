@@ -192,6 +192,10 @@ def run_single_experiment(
             "log_path": summary.get("log_path", ""),
             "total_input_tokens": summary.get("run_total_input_tokens", 0),
             "total_output_tokens": summary.get("run_total_output_tokens", 0),
+            "total_thinking_tokens": summary.get("run_total_thinking_tokens", 0),
+            "reflection_input_tokens": summary.get("run_reflection_input_tokens", 0),
+            "reflection_output_tokens": summary.get("run_reflection_output_tokens", 0),
+            "reflection_thinking_tokens": summary.get("run_reflection_thinking_tokens", 0),
         }
 
         if "evaluation" in summary:
@@ -215,9 +219,13 @@ def run_single_experiment(
             and result.get("log_path")
             and os.path.exists(result["log_path"])
         ):
-            total_in, total_out = _aggregate_tokens_from_log(result["log_path"])
+            total_in, total_out, total_think, r_in, r_out, r_think = _aggregate_tokens_from_log(result["log_path"])
             result["total_input_tokens"] = total_in
             result["total_output_tokens"] = total_out
+            result["total_thinking_tokens"] = total_think
+            result["reflection_input_tokens"] = r_in
+            result["reflection_output_tokens"] = r_out
+            result["reflection_thinking_tokens"] = r_think
 
         logger.info(
             f"[DONE] {exp_id} — Exec Acc: {result.get('execution_accuracy', 'N/A')}, "
@@ -243,10 +251,17 @@ def run_single_experiment(
             semaphore.release()
 
 
-def _aggregate_tokens_from_log(log_path: str) -> tuple[int, int]:
-    """Read a JSONL log and sum up input/output tokens."""
+def _aggregate_tokens_from_log(log_path: str) -> tuple[int, int, int, int, int, int]:
+    """Read a JSONL log and sum up input/output/thinking tokens.
+
+    Returns (main_in, main_out, main_think, ref_in, ref_out, ref_think).
+    """
     total_in = 0
     total_out = 0
+    total_think = 0
+    ref_in = 0
+    ref_out = 0
+    ref_think = 0
     try:
         with open(log_path, "r", encoding="utf-8") as f:
             for line in f:
@@ -258,11 +273,20 @@ def _aggregate_tokens_from_log(log_path: str) -> tuple[int, int]:
                     metrics = record.get("output", {}).get("metrics", {})
                     total_in += metrics.get("total_input_tokens", 0)
                     total_out += metrics.get("total_output_tokens", 0)
+                    total_think += metrics.get("total_thinking_tokens", 0)
+                    # Reflection tokens tracked separately
+                    ref = record.get("output", {}).get("reflection")
+                    if isinstance(ref, dict):
+                        ref_m = ref.get("metrics", {})
+                        if isinstance(ref_m, dict):
+                            ref_in += ref_m.get("total_input_tokens", 0)
+                            ref_out += ref_m.get("total_output_tokens", 0)
+                            ref_think += ref_m.get("total_thinking_tokens", 0)
                 except json.JSONDecodeError:
                     continue
     except Exception:
         pass
-    return total_in, total_out
+    return total_in, total_out, total_think, ref_in, ref_out, ref_think
 
 
 def generate_report(results: list[dict], output_path: str, strategies: list[str], datasets: list[str]):
@@ -285,8 +309,8 @@ def generate_report(results: list[dict], output_path: str, strategies: list[str]
         f"",
         f"## 总览",
         f"",
-        f"| 数据集 | 策略 | 模型 | 样本数 | 完成数 | 失败数 | 跳过数 | 执行准确率 | 精确匹配率 | Input Tokens | Output Tokens | 用时(s) | 状态 |",
-        f"|--------|------|------|--------|--------|--------|--------|-----------|-----------|-------------|--------------|---------|------|",
+        f"| 数据集 | 策略 | 模型 | 样本数 | 完成数 | 失败数 | 跳过数 | 执行准确率 | 精确匹配率 | Input Tokens | Output Tokens | Reflect In | Reflect Out | 用时(s) | 状态 |",
+        f"|--------|------|------|--------|--------|--------|--------|-----------|-----------|-------------|--------------|-----------|------------|---------|------|",
     ]
 
     for r in sorted(results, key=lambda x: (x["dataset"], x["strategy"], x["model"])):
@@ -295,17 +319,19 @@ def generate_report(results: list[dict], output_path: str, strategies: list[str]
             em_acc = f"{r['exact_match_accuracy']:.2%}" if r.get("exact_match_accuracy") is not None else "—"
             in_tok = f"{r.get('total_input_tokens', 0):,}"
             out_tok = f"{r.get('total_output_tokens', 0):,}"
+            ref_in = f"{r.get('reflection_input_tokens', 0):,}"
+            ref_out = f"{r.get('reflection_output_tokens', 0):,}"
             state_text = status_label.get(r["status"], r["status"])
             lines.append(
                 f"| {r['dataset']} | {r['strategy']} | {r['model']} "
                 f"| {r.get('total', '?')} | {r.get('completed', '?')} | {r.get('failed', '?')} | {r.get('skipped', 0)} "
-                f"| {exec_acc} | {em_acc} | {in_tok} | {out_tok} "
+                f"| {exec_acc} | {em_acc} | {in_tok} | {out_tok} | {ref_in} | {ref_out} "
                 f"| {r['elapsed_seconds']} | {state_text} |"
             )
         else:
             lines.append(
                 f"| {r['dataset']} | {r['strategy']} | {r['model']} "
-                f"| — | — | — | — | — | — | — | — "
+                f"| — | — | — | — | — | — | — | — | — | — "
                 f"| {r.get('elapsed_seconds', '?')} | ❌ {r.get('error', 'unknown')[:30]} |"
             )
 
@@ -319,15 +345,17 @@ def generate_report(results: list[dict], output_path: str, strategies: list[str]
 
         lines.append(f"### {dataset.upper()}")
         lines.append(f"")
-        lines.append(f"| 策略 | 模型 | 执行准确率 | 样本数 | Input Tokens | Output Tokens | 用时(s) |")
-        lines.append(f"|------|------|-----------|--------|-------------|--------------|---------|")
+        lines.append(f"| 策略 | 模型 | 执行准确率 | 样本数 | Input Tokens | Output Tokens | Reflect In | Reflect Out | 用时(s) |")
+        lines.append(f"|------|------|-----------|--------|-------------|--------------|-----------|------------|---------|")
         for r in dataset_results:
             exec_acc = f"{r['execution_accuracy']:.2%}" if r.get("execution_accuracy") is not None else "N/A"
             in_tok = f"{r.get('total_input_tokens', 0):,}"
             out_tok = f"{r.get('total_output_tokens', 0):,}"
+            ref_in = f"{r.get('reflection_input_tokens', 0):,}"
+            ref_out = f"{r.get('reflection_output_tokens', 0):,}"
             lines.append(
                 f"| {r['strategy']} | {r['model']} | {exec_acc} "
-                f"| {r.get('total', '?')} | {in_tok} | {out_tok} | {r['elapsed_seconds']} |"
+                f"| {r.get('total', '?')} | {in_tok} | {out_tok} | {ref_in} | {ref_out} | {r['elapsed_seconds']} |"
             )
 
         # Difficulty breakdown
@@ -347,16 +375,18 @@ def generate_report(results: list[dict], output_path: str, strategies: list[str]
 
     # Token usage summary
     lines.extend(["## Token 开销汇总", ""])
-    lines.append("| 数据集 | 策略 | 模型 | Input Tokens | Output Tokens | Total Tokens |")
-    lines.append("|--------|------|------|-------------|--------------|-------------|")
+    lines.append("| 数据集 | 策略 | 模型 | Input Tokens | Output Tokens | Reflect In | Reflect Out | Total Tokens |")
+    lines.append("|--------|------|------|-------------|--------------|-----------|------------|-------------|")
     for r in sorted(results, key=lambda x: (x.get("dataset", ""), x.get("strategy", ""), x.get("model", ""))):
         if r["status"] != "error":
             in_tok = r.get("total_input_tokens", 0)
             out_tok = r.get("total_output_tokens", 0)
-            total = in_tok + out_tok
+            r_in = r.get("reflection_input_tokens", 0)
+            r_out = r.get("reflection_output_tokens", 0)
+            total = in_tok + out_tok + r_in + r_out
             lines.append(
                 f"| {r['dataset']} | {r['strategy']} | {r['model']} "
-                f"| {in_tok:,} | {out_tok:,} | {total:,} |"
+                f"| {in_tok:,} | {out_tok:,} | {r_in:,} | {r_out:,} | {total:,} |"
             )
     lines.append("")
 

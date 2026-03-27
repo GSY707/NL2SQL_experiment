@@ -308,3 +308,4 @@ class VannaStrategy(BaseStrategyExecutor):
 
         metrics.total_input_tokens += int(getattr(usage, "prompt_tokens", 0) or 0)
         metrics.total_output_tokens += int(getattr(usage, "completion_tokens", 0) or 0)
+        metrics.total_thinking_tokens += int(getattr(usage, "thinking_tokens", 0) or 0)

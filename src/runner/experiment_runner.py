@@ -130,6 +130,10 @@ class ExperimentRunner:
         )
         run_total_input_tokens = 0
         run_total_output_tokens = 0
+        run_total_thinking_tokens = 0
+        run_reflection_input_tokens = 0
+        run_reflection_output_tokens = 0
+        run_reflection_thinking_tokens = 0
         adapter = self.evaluator._get_adapter(exp_config.dataset)
         
         for sample in samples:
@@ -146,6 +150,20 @@ class ExperimentRunner:
             result = strategy.execute(sample, llm_client, self.config)
             run_total_input_tokens += result.metrics.total_input_tokens
             run_total_output_tokens += result.metrics.total_output_tokens
+            run_total_thinking_tokens += result.metrics.total_thinking_tokens
+
+            # Warn if a successful LLM call reports zero tokens (likely tracking bug)
+            if (
+                result.status == "success"
+                and result.metrics.api_calls > 0
+                and result.metrics.total_input_tokens == 0
+                and result.metrics.total_output_tokens == 0
+            ):
+                logger.warning(
+                    "Sample %s succeeded with %d API call(s) but 0 tokens — possible tracking issue",
+                    sample.sample_id,
+                    result.metrics.api_calls,
+                )
 
             # Capture the main solving conversation before any optional reflection resets it.
             conversation_log = []
@@ -191,6 +209,14 @@ class ExperimentRunner:
                     if hasattr(llm_client, 'conversation_log'):
                         reflection_log = list(llm_client.conversation_log)
 
+            # Track reflection tokens separately (not merged into run totals).
+            if reflection and isinstance(reflection, dict):
+                ref_metrics = reflection.get("metrics", {})
+                if isinstance(ref_metrics, dict):
+                    run_reflection_input_tokens += ref_metrics.get("total_input_tokens", 0)
+                    run_reflection_output_tokens += ref_metrics.get("total_output_tokens", 0)
+                    run_reflection_thinking_tokens += ref_metrics.get("total_thinking_tokens", 0)
+
             # Create log record
             record = {
                 "dataset": exp_config.dataset,
@@ -217,6 +243,7 @@ class ExperimentRunner:
                     "metrics": {
                         "total_input_tokens": result.metrics.total_input_tokens,
                         "total_output_tokens": result.metrics.total_output_tokens,
+                        "total_thinking_tokens": result.metrics.total_thinking_tokens,
                         "api_calls": result.metrics.api_calls,
                         "execution_time_ms": result.metrics.execution_time_ms
                     },
@@ -240,6 +267,10 @@ class ExperimentRunner:
         summary = tracker.get_summary()
         summary["run_total_input_tokens"] = run_total_input_tokens
         summary["run_total_output_tokens"] = run_total_output_tokens
+        summary["run_total_thinking_tokens"] = run_total_thinking_tokens
+        summary["run_reflection_input_tokens"] = run_reflection_input_tokens
+        summary["run_reflection_output_tokens"] = run_reflection_output_tokens
+        summary["run_reflection_thinking_tokens"] = run_reflection_thinking_tokens
         logger.info(f"Experiment complete: {summary['completed']}/{summary['total']} samples")
         
         # Auto-evaluate if requested

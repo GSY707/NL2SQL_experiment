@@ -18,7 +18,7 @@ vertex:
   service_account_email: "vertex-express@skzy-assistant.iam.gserviceaccount.com"
 
 agent:
-  max_steps: 10
+  max_steps: 20
   timeout: 30 # seconds
 
 # --- 以下为 L1 设计阶段规划的配置项 (实现时启用) ---
@@ -82,7 +82,7 @@ strategies:
 
   self_correction:
     enable_debug_reflection: true
-    debug_reflection_max_steps: 8
+    debug_reflection_max_steps: 20
 
   workflow:
     enable_debug_reflection: true
@@ -90,11 +90,11 @@ strategies:
 
   # Agent 策略配置 (agent_heuristic)
   agent_heuristic:
-    max_steps: 8
+    max_steps: 20
     tool_result_max_chars: 480
     canonical_tool_echo: true
     enable_debug_reflection: true
-    debug_reflection_max_steps: 8
+    debug_reflection_max_steps: 20
 
   # Multi-role Agent 配置 (agent_multi_role)
   agent_multi_role:

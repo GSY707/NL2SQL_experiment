@@ -229,6 +229,7 @@ class BaseStrategyExecutor(ABC):
         if hasattr(response, 'usage'):
             metrics.total_input_tokens += getattr(response.usage, 'prompt_tokens', 0)
             metrics.total_output_tokens += getattr(response.usage, 'completion_tokens', 0)
+            metrics.total_thinking_tokens += getattr(response.usage, 'thinking_tokens', 0)
         
         # Extract text from response
         if hasattr(response, 'content'):

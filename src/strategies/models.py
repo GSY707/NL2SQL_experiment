@@ -13,6 +13,7 @@ class StrategyMetrics:
     """Metrics for a strategy execution."""
     total_input_tokens: int = 0
     total_output_tokens: int = 0
+    total_thinking_tokens: int = 0
     api_calls: int = 0
     execution_time_ms: int = 0
     retry_count: int = 0

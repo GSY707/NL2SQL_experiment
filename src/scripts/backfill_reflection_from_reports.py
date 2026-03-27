@@ -23,7 +23,7 @@ from src.common.llm_client import UnifiedLLMClient
 from src.data_loader.factory import DataLoaderFactory
 from src.data_loader.models import Sample
 from src.evaluator.evaluator import Evaluator
-from src.scripts.run_batch_test import get_concurrency_limit, get_concurrency_group
+from src.scripts.run_batch_test import PROVIDER_CONCURRENCY, get_concurrency_group, get_provider
 from src.strategies.factory import StrategyFactory
 
 
@@ -44,6 +44,11 @@ class BackfillTarget:
 
 def target_identity(dataset: str, strategy: str, model: str, sample_id: str) -> str:
     return "::".join([dataset or "", strategy or "", model or "", sample_id or ""])
+
+
+def get_concurrency_limit(model_name: str) -> int:
+    provider = get_provider(model_name)
+    return max(1, int(PROVIDER_CONCURRENCY.get(provider, 3)))
 
 
 def parse_args() -> argparse.Namespace:
@@ -456,12 +461,12 @@ def main() -> None:
     }
     concurrency_semaphores: dict[str, threading.Semaphore] = {}
     for group in concurrency_groups:
-        if group.startswith("model::"):
+        if group.startswith("gemini::"):
             model_name = group.split("::", 1)[1]
-            concurrency_semaphores[group] = threading.Semaphore(get_concurrency_limit(model_name, False))
+            concurrency_semaphores[group] = threading.Semaphore(get_concurrency_limit(model_name))
         else:
             group_model = group.split("::", 1)[-1] if "::" in group else group
-            concurrency_semaphores[group] = threading.Semaphore(get_concurrency_limit(group_model, False))
+            concurrency_semaphores[group] = threading.Semaphore(get_concurrency_limit(group_model))
 
     max_workers = args.max_workers or max(1, sum(semaphore._value for semaphore in concurrency_semaphores.values()))
 
