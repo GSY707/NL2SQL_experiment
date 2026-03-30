@@ -23,6 +23,7 @@ sys.path.insert(0, project_root)
 from src.common.llm_client import UnifiedLLMClient
 from src.data_loader.factory import DataLoaderFactory
 from src.data_loader.models import Sample
+from src.scripts.historical_log_error_support import HistoricalLogErrorResolver, iter_latest_log_records
 from src.scripts.run_batch_test import PROVIDER_CONCURRENCY, get_provider
 
 
@@ -134,21 +135,6 @@ def read_jsonl(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
     return rows
 
 
-def _iter_latest_log_records(log_path: Path) -> list[dict[str, Any]]:
-    latest_by_sample: dict[str, dict[str, Any]] = {}
-    with log_path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            sample_id = str(row.get("sample_id") or "").strip()
-            if not sample_id:
-                continue
-            latest_by_sample[sample_id] = row
-    return list(latest_by_sample.values())
-
-
 def _record_has_error(row: dict[str, Any]) -> bool:
     output = row.get("output") or {}
     status = output.get("status", row.get("status"))
@@ -167,7 +153,11 @@ def _record_has_error(row: dict[str, Any]) -> bool:
     return False
 
 
-def load_rows_from_reports(report_paths: list[str], limit: int | None = None) -> list[dict[str, Any]]:
+def load_rows_from_reports(
+    report_paths: list[str],
+    limit: int | None = None,
+    error_resolver: HistoricalLogErrorResolver | None = None,
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     seen_identities: set[str] = set()
 
@@ -189,13 +179,24 @@ def load_rows_from_reports(report_paths: list[str], limit: int | None = None) ->
             if not log_path.exists():
                 continue
 
-            for record in _iter_latest_log_records(log_path):
-                if not _record_has_error(record):
+            for record in iter_latest_log_records(log_path):
+                dataset = entry.get("dataset") or record.get("dataset")
+                has_error = (
+                    error_resolver.record_has_error(record, str(dataset or ""))
+                    if error_resolver is not None
+                    else _record_has_error(record)
+                )
+                if not has_error:
                     continue
 
                 output = record.get("output") or {}
+                evaluation = (
+                    error_resolver.get_or_compute_evaluation(record, str(dataset or ""))
+                    if error_resolver is not None
+                    else output.get("evaluation") or record.get("evaluation") or {}
+                )
                 row = {
-                    "dataset": entry.get("dataset") or record.get("dataset"),
+                    "dataset": dataset,
                     "strategy": entry.get("strategy") or record.get("strategy"),
                     "model": entry.get("model") or record.get("model"),
                     "sample_id": record.get("sample_id"),
@@ -205,7 +206,7 @@ def load_rows_from_reports(report_paths: list[str], limit: int | None = None) ->
                     "predicted_sql": output.get("predicted_sql") or output.get("final_answer_sql") or record.get("predicted_sql"),
                     "status": output.get("status", record.get("status")),
                     "error_message": output.get("error_message") or record.get("error_message"),
-                    "evaluation": output.get("evaluation") or record.get("evaluation") or {},
+                    "evaluation": evaluation,
                     "reflection": output.get("reflection") or record.get("reflection"),
                     "source_report": str(report_path),
                     "source_log_path": str(log_path),
@@ -1237,12 +1238,13 @@ def main() -> None:
     config = load_yaml(args.config)
     path_config = load_yaml(args.path_config)
     output_dir = ensure_output_dir(args.output_dir)
+    error_resolver = HistoricalLogErrorResolver(args.config, args.path_config)
 
     if not args.input and not args.reports:
         raise ValueError("Either --input or --reports must be provided.")
 
     if args.reports:
-        input_rows = load_rows_from_reports(args.reports, args.max_records)
+        input_rows = load_rows_from_reports(args.reports, args.max_records, error_resolver=error_resolver)
     else:
         input_rows = read_jsonl(Path(args.input), args.max_records)
     parsed_records = enrich_records(input_rows, path_config, config)

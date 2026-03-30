@@ -2,7 +2,8 @@
 Batch End-to-End Test Script
 
 Runs experiments across all datasets × models × strategies.
-Uses concurrent execution with per-provider concurrency limits.
+Uses a group-aware scheduler so per-model/provider limits do not block the
+global worker pool with tasks that are only waiting for capacity.
 
 Usage:
     python -m src.scripts.run_batch_test [--samples 100] [--dry-run]
@@ -16,9 +17,8 @@ import os
 import sys
 import time
 import logging
-import threading
 from datetime import datetime
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 # Add project root to path
 project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -80,18 +80,18 @@ SEED = 42
 # Per-provider concurrency limits
 # Tested 2026-03-16 with test/test_rate_limits.py.
 # Gemini hits 429 RESOURCE_EXHAUSTED at concurrency ~8; others are fine up to 15.
-# Values below are *per provider*, applied independently so that multiple
-# providers can run in parallel without interfering with each other.
-# When multiple batch tests run simultaneously, the limits still apply per-process;
-# halve the values if you routinely launch 2+ processes against the same API keys.
+# Values below are provider-wide for non-Gemini providers.
+# Gemini is handled separately as a per-model concurrency cap because late-stage
+# runs would otherwise concentrate too many threads on the single remaining model.
 PROVIDER_CONCURRENCY = {
     "deepseek":     10,
     "longcat":      10,
     "vectorengine": 10,
-    "gemini":        3,   # Vertex AI free-tier rate limit is strict
+    "gemini":        1,   # Applied per Gemini model by default
 }
 # Batch mode multiplier (capped by provider ceiling to avoid 429s)
 BATCH_CONCURRENCY_MULTIPLIER = 1.5
+DEFAULT_CONCURRENCY_FALLBACK = 3
 
 
 def get_provider(model_name: str) -> str:
@@ -115,6 +115,49 @@ def get_concurrency_group(model_name: str) -> str:
     return provider
 
 
+def get_group_concurrency_limit(
+    concurrency_group: str,
+    provider_limits: dict[str, int],
+    gemini_model_workers: int,
+) -> int:
+    """Return the concurrency limit for a scheduling group."""
+    provider = concurrency_group.split("::", 1)[0]
+    if provider == "gemini":
+        return gemini_model_workers
+    return provider_limits.get(provider, DEFAULT_CONCURRENCY_FALLBACK)
+
+
+def build_group_limits(
+    models: list[str],
+    provider_limits: dict[str, int],
+    gemini_model_workers: int,
+) -> dict[str, int]:
+    """Build concurrency limits for all groups present in the run."""
+    groups = {get_concurrency_group(model) for model in models}
+    return {
+        group: get_group_concurrency_limit(group, provider_limits, gemini_model_workers)
+        for group in sorted(groups)
+    }
+
+
+def select_next_experiment_index(
+    pending_experiments: list[tuple[str, str, str]],
+    active_by_group: dict[str, int],
+    group_limits: dict[str, int],
+) -> int | None:
+    """Return the first experiment index whose group still has capacity."""
+    for index, (_dataset, model, _strategy) in enumerate(pending_experiments):
+        group = get_concurrency_group(model)
+        if active_by_group[group] < group_limits[group]:
+            return index
+    return None
+
+
+def compute_default_max_workers(group_limits: dict[str, int], total_experiments: int) -> int:
+    """Use total group capacity as the default global worker count."""
+    return min(total_experiments, max(1, sum(group_limits.values())))
+
+
 def run_single_experiment(
     runner: ExperimentRunner,
     dataset: str,
@@ -124,20 +167,12 @@ def run_single_experiment(
     n_samples: int,
     difficulties: list[str] | None,
     resume: bool,
-    concurrency_semaphores: dict[str, threading.Semaphore],
 ) -> dict:
-    """Run a single experiment with provider/model concurrency control."""
-    provider = get_provider(model)
-    concurrency_group = get_concurrency_group(model)
-    semaphore = concurrency_semaphores.get(concurrency_group)
+    """Run a single experiment."""
     exp_id = f"{dataset}/{strategy}/{model}"
     logger.info(f"[QUEUED] {exp_id}")
 
     start = time.time()
-
-    # Acquire semaphore to respect per-provider or per-model concurrency.
-    if semaphore:
-        semaphore.acquire()
 
     try:
         logger.info(f"[START] {exp_id}")
@@ -250,9 +285,92 @@ def run_single_experiment(
             "error": str(e),
             "elapsed_seconds": round(elapsed, 1),
         }
-    finally:
-        if semaphore:
-            semaphore.release()
+
+
+def run_experiments(
+    runner: ExperimentRunner,
+    experiments: list[tuple[str, str, str]],
+    task_id: str | None,
+    n_samples: int,
+    difficulties: list[str] | None,
+    resume: bool,
+    max_workers: int,
+    total_experiments: int,
+    group_limits: dict[str, int],
+) -> list[dict]:
+    """Run experiments with global workers and per-group capacity awareness."""
+    pending_experiments = list(experiments)
+    active_by_group = {group: 0 for group in group_limits}
+    all_results: list[dict] = []
+    finished = 0
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures: dict = {}
+
+        while pending_experiments or futures:
+            while pending_experiments and len(futures) < max_workers:
+                next_index = select_next_experiment_index(
+                    pending_experiments,
+                    active_by_group,
+                    group_limits,
+                )
+                if next_index is None:
+                    break
+
+                dataset, model, strategy = pending_experiments.pop(next_index)
+                group = get_concurrency_group(model)
+                active_by_group[group] += 1
+
+                future = executor.submit(
+                    run_single_experiment,
+                    runner,
+                    dataset,
+                    model,
+                    strategy,
+                    task_id,
+                    n_samples,
+                    difficulties,
+                    resume,
+                )
+                futures[future] = (dataset, strategy, model, group)
+
+            if not futures:
+                raise RuntimeError(
+                    "No schedulable experiments are able to start. "
+                    "Check concurrency settings for zero-capacity groups."
+                )
+
+            done, _pending = wait(list(futures.keys()), return_when=FIRST_COMPLETED)
+            for future in done:
+                dataset, strategy, model, group = futures.pop(future)
+                active_by_group[group] = max(0, active_by_group[group] - 1)
+
+                try:
+                    result = future.result()
+                except Exception as exc:
+                    logger.exception("[FAIL] %s/%s/%s — uncaught scheduler exception", dataset, strategy, model)
+                    result = {
+                        "dataset": dataset,
+                        "model": model,
+                        "strategy": strategy,
+                        "task_id": task_id,
+                        "status": "error",
+                        "error": str(exc),
+                        "elapsed_seconds": 0.0,
+                    }
+
+                all_results.append(result)
+                finished += 1
+
+                acc = result.get("execution_accuracy")
+                acc_text = f"{acc:.2%}" if acc is not None else "N/A"
+                print(
+                    f"[{finished}/{total_experiments}] {dataset}/{strategy}/{model} "
+                    f"-> {result.get('status', 'unknown')} "
+                    f"(completed={result.get('completed', 0)}, failed={result.get('failed', 0)}, acc={acc_text})"
+                )
+
+    return all_results
 
 
 def _aggregate_tokens_from_log(log_path: str) -> tuple[int, int, int, int, int, int]:
@@ -440,6 +558,8 @@ def main():
                         help="Filter by difficulties (e.g., easy medium hard)")
     parser.add_argument("--max-workers", type=int, default=None,
                         help="Max total parallel workers (default: auto)")
+    parser.add_argument("--gemini-model-workers", type=int, default=1,
+                        help="Max concurrent experiments per Gemini model (default: 1)")
     parser.add_argument("--batch", action="store_true",
                         help="High-concurrency mode for bulk testing (not Vertex/GCP batch prediction)")
     parser.add_argument("--resume", action="store_true",
@@ -485,12 +605,10 @@ def main():
     else:
         provider_limits = dict(PROVIDER_CONCURRENCY)
 
-    max_workers = args.max_workers or max(
-        len(models) * len(strategies),
-        sum(provider_limits.get(get_provider(m), 3) for m in models),
-    )
-
     total_experiments = len(datasets) * len(models) * len(strategies)
+    group_limits = build_group_limits(models, provider_limits, args.gemini_model_workers)
+    max_workers = args.max_workers or compute_default_max_workers(group_limits, total_experiments)
+
     print(f"\n=== NL2SQL Batch E2E Test ===")
     print(f"Datasets:   {datasets}")
     print(f"Models:     {models}")
@@ -499,6 +617,7 @@ def main():
     print(f"Difficulties: {difficulties if difficulties else 'all'}")
     print(f"Total experiments: {total_experiments}")
     print(f"Per-provider concurrency: {provider_limits}")
+    print(f"Per-group concurrency: {group_limits}")
     print(f"Max workers: {max_workers}")
     print(f"Batch mode: {'ON' if args.batch else 'OFF'}")
     print(f"Resume mode: {'ON' if args.resume else 'OFF (force rerun)'}")
@@ -513,20 +632,17 @@ def main():
             for strat in strategies:
                 for model in models:
                     provider = get_provider(model)
+                    group = get_concurrency_group(model)
                     diff_text = difficulties if difficulties else "all"
-                    print(f"  [PLAN] {ds} / {strat} / {model} (provider: {provider}, difficulties: {diff_text})")
+                    print(
+                        f"  [PLAN] {ds} / {strat} / {model} "
+                        f"(provider: {provider}, group: {group}, group_limit: {group_limits[group]}, difficulties: {diff_text})"
+                    )
         print(f"\n(Dry run — no experiments executed)")
         return
 
     # Initialize runner
     runner = ExperimentRunner("config.yaml", "path.yaml")
-
-    # Create semaphores. Gemini is limited per model; other providers remain provider-wide.
-    concurrency_groups = {get_concurrency_group(m) for m in models}
-    concurrency_semaphores = {}
-    for group in concurrency_groups:
-        provider = group.split("::", 1)[0]
-        concurrency_semaphores[group] = threading.Semaphore(provider_limits.get(provider, 3))
 
     # Build experiment list
     experiments = []
@@ -535,36 +651,19 @@ def main():
             for model in models:
                 experiments.append((dataset, model, strat))
 
-    all_results = []
     total_start = time.time()
 
-    # Run all experiments with thread pool + per-provider semaphores
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {}
-        for dataset, model, strat in experiments:
-            future = executor.submit(
-                run_single_experiment,
-                runner, dataset, model, strat, args.task_id, args.samples,
-                difficulties,
-                args.resume,
-                concurrency_semaphores,
-            )
-            futures[future] = (dataset, strat, model)
-
-        finished = 0
-        for future in as_completed(futures):
-            result = future.result()
-            all_results.append(result)
-            finished += 1
-
-            dataset, strat, model = futures[future]
-            acc = result.get("execution_accuracy")
-            acc_text = f"{acc:.2%}" if acc is not None else "N/A"
-            print(
-                f"[{finished}/{total_experiments}] {dataset}/{strat}/{model} "
-                f"-> {result.get('status', 'unknown')} "
-                f"(completed={result.get('completed', 0)}, failed={result.get('failed', 0)}, acc={acc_text})"
-            )
+    all_results = run_experiments(
+        runner=runner,
+        experiments=experiments,
+        task_id=args.task_id,
+        n_samples=args.samples,
+        difficulties=difficulties,
+        resume=args.resume,
+        max_workers=max_workers,
+        total_experiments=total_experiments,
+        group_limits=group_limits,
+    )
 
     total_elapsed = time.time() - total_start
     print(f"\n=== All experiments complete in {total_elapsed:.1f}s ===")

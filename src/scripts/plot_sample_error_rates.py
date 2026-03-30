@@ -168,11 +168,8 @@ def build_ranked_rows(report_paths: list[str], backfill_path: str, analysis_inpu
                     if not line:
                         continue
                     row = json.loads(line)
-                    output = row.get("output") or {}
-                    predicted_sql = (output.get("predicted_sql") or row.get("predicted_sql") or "").strip()
-                    status = output.get("status", row.get("status"))
                     sample_id = str(row.get("sample_id") or "").strip()
-                    if not sample_id or not predicted_sql or status != "success":
+                    if not sample_id:
                         continue
 
                     run_key = combo_key(row.get("model"), row.get("strategy"), sample_id)

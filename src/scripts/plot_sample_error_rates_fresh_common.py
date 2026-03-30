@@ -37,6 +37,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 
 from src.data_loader.factory import DataLoaderFactory
+from src.scripts.historical_log_error_support import HistoricalLogErrorResolver, iter_latest_log_records
 
 
 DIFFICULTY_ORDER = ["extra", "hard", "medium", "easy", "unknown"]
@@ -73,6 +74,50 @@ ERROR_FAMILY_COLORS = {
     "结构": "#ff9896",
     "评估/数据": "#9467bd",
     "其他": "#c5b0d5",
+}
+
+MECHANISM_ORDER = [
+    "reasoning_failure",
+    "insufficient_information",
+    "sql_construction_or_execution",
+    "evaluation_or_annotation_issue",
+    "other_or_unclear",
+]
+MECHANISM_LABELS = {
+    "reasoning_failure": "推理失败",
+    "insufficient_information": "信息不足",
+    "sql_construction_or_execution": "SQL构造/执行问题",
+    "evaluation_or_annotation_issue": "评估/标注口径问题",
+    "other_or_unclear": "其他/不确定",
+}
+MECHANISM_COLORS = {
+    "reasoning_failure": "#2b79b3",
+    "insufficient_information": "#9bb7d9",
+    "sql_construction_or_execution": "#d62728",
+    "evaluation_or_annotation_issue": "#9467bd",
+    "other_or_unclear": "#c5b0d5",
+}
+MECHANISM_ALIASES = {
+    "reasoning failure": "reasoning_failure",
+    "reasoning_failure": "reasoning_failure",
+    "推理失败": "reasoning_failure",
+    "insufficient information": "insufficient_information",
+    "information gap": "insufficient_information",
+    "missing information": "insufficient_information",
+    "insufficient_information": "insufficient_information",
+    "信息不足": "insufficient_information",
+    "sql construction or execution": "sql_construction_or_execution",
+    "sql_construction_or_execution": "sql_construction_or_execution",
+    "sql构造或执行问题": "sql_construction_or_execution",
+    "sql构造/执行问题": "sql_construction_or_execution",
+    "evaluation or annotation issue": "evaluation_or_annotation_issue",
+    "evaluation_or_annotation_issue": "evaluation_or_annotation_issue",
+    "评估或标注口径问题": "evaluation_or_annotation_issue",
+    "评估/标注口径问题": "evaluation_or_annotation_issue",
+    "other or unclear": "other_or_unclear",
+    "other_or_unclear": "other_or_unclear",
+    "其他": "other_or_unclear",
+    "其他/不确定": "other_or_unclear",
 }
 
 STRATEGY_ORDER = [
@@ -158,39 +203,6 @@ def _get_present_model_order(rows: list[dict[str, Any]]) -> list[str]:
 
 def combo_key(model: Any, strategy: Any, sample_id: Any) -> tuple[str, str, str]:
     return (str(model or ""), str(strategy or ""), str(sample_id or ""))
-
-
-def _iter_latest_log_records(log_path: Path) -> list[dict[str, Any]]:
-    latest_by_sample: dict[str, dict[str, Any]] = {}
-    with log_path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            sample_id = str(row.get("sample_id") or "").strip()
-            if not sample_id:
-                continue
-            latest_by_sample[sample_id] = row
-    return list(latest_by_sample.values())
-
-
-def _record_has_error(row: dict[str, Any]) -> bool:
-    output = row.get("output") or {}
-    status = output.get("status", row.get("status"))
-    predicted_sql = output.get("predicted_sql") or row.get("predicted_sql")
-    evaluation = output.get("evaluation") or {}
-    execution_match = evaluation.get("execution_match")
-
-    if status != "success":
-        return True
-    if predicted_sql is None:
-        return True
-    if isinstance(predicted_sql, str) and not predicted_sql.strip():
-        return True
-    if execution_match is False:
-        return True
-    return False
 
 
 def load_yaml(path: str) -> dict[str, Any]:
@@ -363,6 +375,40 @@ def map_error_to_family(label: str) -> str:
     return "其他"
 
 
+def normalize_mechanism_label(label: str) -> str:
+    normalized = str(label or "").strip().lower().replace("-", "_")
+    normalized = "_".join(part for part in normalized.split())
+    return MECHANISM_ALIASES.get(normalized) or MECHANISM_ALIASES.get(str(label or "").strip().lower()) or "other_or_unclear"
+
+
+def extract_mechanism_contributions(row: dict[str, Any]) -> dict[str, float]:
+    values = row.get("mechanism_top_levels") or []
+    contributions: dict[str, float] = defaultdict(float)
+
+    if isinstance(values, list):
+        for item in values:
+            if not isinstance(item, dict):
+                continue
+            label = normalize_mechanism_label(str(item.get("label") or "").strip())
+            try:
+                weight = float(item.get("weight", 0.0))
+            except (TypeError, ValueError):
+                weight = 0.0
+            if weight > 0:
+                contributions[label] += weight
+
+    total = sum(contributions.values())
+    if total > 0:
+        return {label: weight / total for label, weight in contributions.items()}
+
+    status = str(row.get("analysis_status") or row.get("status") or "").strip()
+    if status == "llm_error":
+        return {"other_or_unclear": 1.0}
+    if status == "missing_reflection_explanation":
+        return {"other_or_unclear": 1.0}
+    return {"other_or_unclear": 1.0}
+
+
 def _append_unique_text(values: list[str], seen: set[str], candidate: Any) -> None:
     text = str(candidate or "").strip()
     if not text:
@@ -410,12 +456,14 @@ def build_ranked_rows(
     analysis_input_path: str | None = None,
     stack_by: str = "error_family",
 ) -> list[dict[str, Any]]:
+    error_resolver = HistoricalLogErrorResolver(config_path, path_config_path)
     attempts_by_sample: Counter[str] = Counter()
     errors_by_sample: Counter[str] = Counter()
     stack_errors_by_sample: dict[str, Counter[str]] = defaultdict(Counter)
     sample_dataset: dict[str, str] = {}
     valid_runs: set[tuple[str, str, str]] = set()
     family_by_run: dict[tuple[str, str, str], str] = {}
+    mechanism_by_run: dict[tuple[str, str, str], dict[str, float]] = {}
     error_runs: list[tuple[tuple[str, str, str], str]] = []
 
     datasets: set[str] = set()
@@ -433,7 +481,7 @@ def build_ranked_rows(
             if not log_path.exists():
                 continue
 
-            for row in _iter_latest_log_records(log_path):
+            for row in iter_latest_log_records(log_path):
                 sample_id = str(row.get("sample_id") or "").strip()
                 if not sample_id:
                     continue
@@ -442,7 +490,7 @@ def build_ranked_rows(
                 valid_runs.add(run_key)
                 attempts_by_sample[sample_id] += 1
                 sample_dataset[sample_id] = dataset or str(row.get("dataset") or "").strip()
-                if _record_has_error(row):
+                if error_resolver.record_has_error(row, dataset or str(row.get("dataset") or "")):
                     log_family = _infer_error_family_from_record(row)
                     if log_family:
                         family_by_run[run_key] = log_family
@@ -462,6 +510,8 @@ def build_ranked_rows(
                 continue
             if run_key not in family_by_run:
                 family_by_run[run_key] = map_error_to_family(select_error_label(row))
+            if run_key not in mechanism_by_run:
+                mechanism_by_run[run_key] = extract_mechanism_contributions(row)
 
     if backfill_path and Path(backfill_path).exists():
         for line in Path(backfill_path).read_text(encoding="utf-8").splitlines():
@@ -482,14 +532,18 @@ def build_ranked_rows(
     for run_key, sample_id in error_runs:
         if stack_by == "error_family":
             key = family_by_run.get(run_key, "其他")
+            stack_errors_by_sample[sample_id][key] += 1
+        elif stack_by == "mechanism":
+            for key, weight in mechanism_by_run.get(run_key, {"other_or_unclear": 1.0}).items():
+                stack_errors_by_sample[sample_id][key] += weight
         elif stack_by == "strategy":
             key = run_key[1]
+            stack_errors_by_sample[sample_id][key] += 1
         elif stack_by == "model":
             key = run_key[0]
+            stack_errors_by_sample[sample_id][key] += 1
         else:
             raise ValueError(f"Unsupported stack_by: {stack_by}")
-
-        stack_errors_by_sample[sample_id][key] += 1
 
     rows: list[dict[str, Any]] = []
     for sample_id, attempts in attempts_by_sample.items():
@@ -532,6 +586,7 @@ def build_ranked_rows_by_model_section(
     config_path: str,
     path_config_path: str,
 ) -> list[dict[str, Any]]:
+    error_resolver = HistoricalLogErrorResolver(config_path, path_config_path)
     attempts_by_sample: Counter[str] = Counter()
     errors_by_sample: Counter[str] = Counter()
     stack_errors_by_sample: dict[str, Counter[str]] = defaultdict(Counter)
@@ -553,7 +608,7 @@ def build_ranked_rows_by_model_section(
             if not log_path.exists():
                 continue
 
-            for row in _iter_latest_log_records(log_path):
+            for row in iter_latest_log_records(log_path):
                 sample_id = str(row.get("sample_id") or "").strip()
                 model = str(row.get("model") or "").strip()
                 strategy = str(row.get("strategy") or "").strip()
@@ -563,7 +618,7 @@ def build_ranked_rows_by_model_section(
                 attempts_by_sample[sample_id] += 1
                 sample_dataset[sample_id] = dataset or str(row.get("dataset") or "").strip()
                 model_presence[sample_id].add(model)
-                if _record_has_error(row):
+                if error_resolver.record_has_error(row, dataset or str(row.get("dataset") or "")):
                     errors_by_sample[sample_id] += 1
                     stack_errors_by_sample[sample_id][f"{model}::{strategy}"] += 1
 
@@ -619,6 +674,14 @@ def get_stack_config(stack_by: str) -> tuple[list[str], dict[str, str], dict[str
             ERROR_FAMILY_COLORS,
             "样本错误率排序图（按错误类型叠加）",
             "柱体内部颜色表示不同错误类型对总错误率的贡献",
+        )
+    if stack_by == "mechanism":
+        return (
+            MECHANISM_ORDER,
+            MECHANISM_LABELS,
+            MECHANISM_COLORS,
+            "样本错误率排序图（按高层机制叠加）",
+            "柱体内部颜色表示不同高层机制对总错误率的贡献",
         )
     if stack_by == "strategy":
         return (

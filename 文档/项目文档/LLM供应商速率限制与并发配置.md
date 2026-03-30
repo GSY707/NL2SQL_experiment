@@ -36,13 +36,13 @@ PROVIDER_CONCURRENCY = {
     "deepseek":     10,
     "longcat":      10,
     "vectorengine": 10,
-   "gemini":        3,   # Vertex AI 限流严格，留出安全余量
+   "gemini":        1,   # 默认按“每个 Gemini 模型 1 个实验线程”执行
 }
 ```
 
-### Gemini 并发语义（2026-03-23 更新）
+### Gemini 并发语义（2026-03-31 更新）
 
-Gemini 现在仍使用 `PROVIDER_CONCURRENCY["gemini"] = 3`，但其含义已经变化：
+Gemini 现在默认使用 `--gemini-model-workers 1`，其含义是：
 
 - **旧语义**：整个 Gemini provider 共用一个并发桶
 - **新语义**：按模型分组限流，每个模型各自拥有一个并发桶，例如：
@@ -50,35 +50,41 @@ Gemini 现在仍使用 `PROVIDER_CONCURRENCY["gemini"] = 3`，但其含义已经
    - `gemini::gemini-2.5-flash-lite`
    - `gemini::gemini-3.1-flash-lite-preview`
 
+并且默认情况下，每个桶的容量是 **1**，也就是：
+
+- `gemini-2.0-flash-lite` 最多同时跑 1 个实验
+- `gemini-2.5-flash-lite` 最多同时跑 1 个实验
+- `gemini-3.1-flash-lite-preview` 最多同时跑 1 个实验
+
 对应实现位于：
 
 - `src/scripts/run_batch_test.py` 的 `get_concurrency_group()`
-- `src/scripts/run_batch_test.py` 的 `concurrency_semaphores` 初始化逻辑
+- `src/scripts/run_batch_test.py` 的 `build_group_limits()`
+- `src/scripts/run_batch_test.py` 的 `run_experiments()`
 
 这意味着多模型混跑时，不会再因为某一个 Gemini 模型被打满而阻塞其他 Gemini 模型。
+同时，调度器现在会只提交“当前真正可运行”的实验，不再让大量等待中的任务先占住 `ThreadPoolExecutor` 的 worker。
 
-### 为什么 Gemini 设为 3 而不是 5？
+### 为什么 Gemini 默认设为每模型 1？
 
-虽然测试结果显示并发 5 可通过，但实际使用中需考虑：
+虽然单模型在轻量压测里可能承受更高并发，但实际 NL2SQL 全量任务里更容易出现两个问题：
 
-1. **多测试同时运行**：如果两个 batch 测试进程同时执行（如 `baseline_direct` 和 `agent`），
-   每个进程的 Gemini 并发加在一起不能超过 API 上限。设为 3 意味着两个进程同时跑时
-   总并发为 6，仍在安全线（~8）以下。
-2. **Prompt 长度差异**：速率限制测试使用极简 prompt，实际 NL2SQL prompt 更长，
-   服务端处理时间更长，并发窗口内累积的请求更多。
-3. **Vertex AI 的限流策略**：除 RPM（requests per minute）外还有 TPM（tokens per minute）
-   限制，长 prompt 会更快触发 TPM 限流。
+1. **后期集中打爆单模型**：当批次后半段只剩某一个 Gemini 模型时，旧调度会把多个 worker 都堆到同一个模型上，容易触发持续 429。
+2. **等待任务占住全局 worker**：旧实现会先把 future 全部提交进线程池，再在 worker 内等待信号量，导致真正可运行的其他模型拿不到线程。
+3. **真实 prompt 比压测重很多**：NL2SQL prompt 远比最小压测更长，TPM 更容易成为瓶颈。
+
+如果确认某个 Gemini 模型的额度稳定，仍可手动传入更高的 `--gemini-model-workers`。
 
 ### Batch 模式
 
-`--batch` 参数会对各 provider 并发乘以 1.5 倍（上限 15）：
+`--batch` 参数仍会对非 Gemini provider 并发乘以 1.5 倍（上限 15）。Gemini 默认建议保持每模型 1：
 
 | Provider     | Normal | Batch |
 |-------------|--------|-------|
 | DeepSeek    | 10     | 15    |
 | LongCat     | 10     | 15    |
 | VectorEngine| 10     | 15    |
-| Gemini      | 3      | 4     |
+| Gemini      | 1/model| 1/model |
 
 ## 4. Vertex / Gemini 鉴权与重试改造（2026-03-23）
 
@@ -136,7 +142,7 @@ Gemini 的 `429 RESOURCE_EXHAUSTED` 现已按 **provider + model** 粒度处理�
 `run_batch_test.py` 实例：
 
 - DeepSeek / LongCat / VectorEngine 仍遵循“同一 provider 的实际并发 = 进程数 × 该 provider 的 concurrency 设置”
-- 对于 Gemini，同一模型的实际并发约为 “进程数 × 3”；不同 Gemini 模型之间不再共享同一个桶
+- 对于 Gemini，同一模型的实际并发约为 “进程数 × gemini_model_workers”；不同 Gemini 模型之间不再共享同一个桶
 - 例如两个进程同时运行 `gemini-2.0-flash-lite`，该模型的总并发约为 6
 - 建议：**同时最多 2 个进程**；若需 3+ 进程，将 Gemini 并发降至 2
 
@@ -144,9 +150,9 @@ Gemini 的 `429 RESOURCE_EXHAUSTED` 现已按 **provider + model** 粒度处理�
 
 | 场景 | Gemini 设置 | 其他 Provider 设置 |
 |------|------------|-------------------|
-| 单进程运行 | 3 | 10 |
-| 双进程并行 | 3 | 10 |
-| 三进程并行 | 2 | 8 |
+| 单进程运行 | 1/model | 10 |
+| 双进程并行 | 1/model | 8-10 |
+| 三进程并行 | 1/model | 6-8 |
 | 不含 Gemini 模型的测试 | — | 15 |
 
 ## 7. 重新测试
