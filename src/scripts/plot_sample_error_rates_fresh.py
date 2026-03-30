@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from src.scripts.plot_sample_error_rates_fresh_common import build_ranked_rows, plot_ranked_error_rates
+from src.scripts.plot_sample_error_rates_fresh_common import build_ranked_rows, filter_zero_error_rows, plot_ranked_error_rates
 
 
 def parse_args() -> argparse.Namespace:
@@ -31,12 +31,19 @@ def main() -> None:
         path_config_path=args.path_config,
         stack_by="error_family",
     )
+    rows, hidden_zero_error_count = filter_zero_error_rows(rows)
 
     output_json_path = Path(args.output_json)
     output_json_path.parent.mkdir(parents=True, exist_ok=True)
     output_json_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    plot_ranked_error_rates(rows, Path(args.output), stack_by="error_family")
+    plot_ranked_error_rates(
+        rows,
+        Path(args.output),
+        stack_by="error_family",
+        hidden_zero_error_count=hidden_zero_error_count,
+        section_by="difficulty",
+    )
 
     print(
         json.dumps(
@@ -44,6 +51,7 @@ def main() -> None:
                 "output": args.output,
                 "output_json": args.output_json,
                 "sample_count": len(rows),
+                "hidden_zero_error_count": hidden_zero_error_count,
                 "top5": rows[:5],
             },
             ensure_ascii=False,

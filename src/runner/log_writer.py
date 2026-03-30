@@ -7,6 +7,7 @@ Handles writing experiment logs to JSONL files.
 import json
 import logging
 import os
+import re
 from datetime import datetime
 from typing import Any
 
@@ -15,6 +16,12 @@ logger = logging.getLogger(__name__)
 
 class LogWriter:
     """Writes experiment logs to JSONL format."""
+
+    @staticmethod
+    def _sanitize_task_id(task_id: str) -> str:
+        normalized = re.sub(r"[^A-Za-z0-9._-]+", "-", task_id.strip())
+        normalized = normalized.strip("-._")
+        return normalized or "task"
 
     @staticmethod
     def _is_successful_record(record: dict[str, Any]) -> bool:
@@ -45,7 +52,8 @@ class LogWriter:
         self,
         dataset: str,
         strategy: str,
-        model: str
+        model: str,
+        task_id: str | None = None,
     ) -> str:
         """
         Generate log file path.
@@ -58,8 +66,11 @@ class LogWriter:
         Returns:
             Log file path
         """
-        date_str = datetime.now().strftime("%Y%m%d")
-        filename = f"{dataset}_{strategy}_{model}_{date_str}.jsonl"
+        if task_id:
+            filename = f"{dataset}_{strategy}_{model}_task-{self._sanitize_task_id(task_id)}.jsonl"
+        else:
+            date_str = datetime.now().strftime("%Y%m%d")
+            filename = f"{dataset}_{strategy}_{model}_{date_str}.jsonl"
         return os.path.join(self.log_dir, filename)
     
     def append(self, record: dict[str, Any], log_path: str):

@@ -23,11 +23,43 @@ sys.path.insert(0, project_root)
 from src.common.llm_client import UnifiedLLMClient
 from src.data_loader.factory import DataLoaderFactory
 from src.data_loader.models import Sample
-from src.scripts.run_batch_test import get_concurrency_limit
+from src.scripts.run_batch_test import PROVIDER_CONCURRENCY, get_provider
 
 
-DEFAULT_ANALYSIS_MODEL = "gpt-4o-mini"
+DEFAULT_ANALYSIS_MODEL = "deepseek-chat"
 DEFAULT_LABEL_CHUNK_SIZE = 120
+MECHANISM_TOP_LEVEL_ORDER = [
+    "reasoning_failure",
+    "insufficient_information",
+    "sql_construction_or_execution",
+    "evaluation_or_annotation_issue",
+    "other_or_unclear",
+]
+MECHANISM_TOP_LEVEL_ALIASES = {
+    "reasoning failure": "reasoning_failure",
+    "reasoning_failure": "reasoning_failure",
+    "reasoning": "reasoning_failure",
+    "推理失败": "reasoning_failure",
+    "信息不足": "insufficient_information",
+    "insufficient information": "insufficient_information",
+    "missing information": "insufficient_information",
+    "information gap": "insufficient_information",
+    "sql construction or execution": "sql_construction_or_execution",
+    "sql_construction_or_execution": "sql_construction_or_execution",
+    "execution issue": "sql_construction_or_execution",
+    "syntax or execution": "sql_construction_or_execution",
+    "sql构造或执行问题": "sql_construction_or_execution",
+    "sql构造/执行问题": "sql_construction_or_execution",
+    "评估或标注口径问题": "evaluation_or_annotation_issue",
+    "evaluation or annotation issue": "evaluation_or_annotation_issue",
+    "evaluation_or_annotation_issue": "evaluation_or_annotation_issue",
+    "annotation issue": "evaluation_or_annotation_issue",
+    "评估问题": "evaluation_or_annotation_issue",
+    "其他": "other_or_unclear",
+    "other": "other_or_unclear",
+    "unclear": "other_or_unclear",
+    "other_or_unclear": "other_or_unclear",
+}
 
 
 @dataclass
@@ -48,9 +80,20 @@ def analysis_identity(row: dict[str, Any]) -> str:
     )
 
 
+def get_concurrency_limit(model_name: str, _batch_mode: bool = False) -> int:
+    provider = get_provider(model_name)
+    return max(1, int(PROVIDER_CONCURRENCY.get(provider, 3)))
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run LLM-assisted reflection analysis")
-    parser.add_argument("--input", required=True, help="Reflection backfill JSONL input")
+    parser.add_argument("--input", default=None, help="Reflection backfill JSONL input")
+    parser.add_argument(
+        "--reports",
+        nargs="+",
+        default=None,
+        help="Optional report JSON files; when provided, load wrong latest log records directly from report logs instead of a backfill JSONL",
+    )
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--path-config", default="path.yaml")
     parser.add_argument("--analysis-model", default=DEFAULT_ANALYSIS_MODEL)
@@ -88,6 +131,93 @@ def read_jsonl(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
             rows.append(json.loads(line))
             if limit is not None and len(rows) >= limit:
                 break
+    return rows
+
+
+def _iter_latest_log_records(log_path: Path) -> list[dict[str, Any]]:
+    latest_by_sample: dict[str, dict[str, Any]] = {}
+    with log_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            sample_id = str(row.get("sample_id") or "").strip()
+            if not sample_id:
+                continue
+            latest_by_sample[sample_id] = row
+    return list(latest_by_sample.values())
+
+
+def _record_has_error(row: dict[str, Any]) -> bool:
+    output = row.get("output") or {}
+    status = output.get("status", row.get("status"))
+    predicted_sql = output.get("predicted_sql") or output.get("final_answer_sql") or row.get("predicted_sql")
+    evaluation = output.get("evaluation") or row.get("evaluation") or {}
+    execution_match = evaluation.get("execution_match")
+
+    if status != "success":
+        return True
+    if predicted_sql is None:
+        return True
+    if isinstance(predicted_sql, str) and not predicted_sql.strip():
+        return True
+    if execution_match is False:
+        return True
+    return False
+
+
+def load_rows_from_reports(report_paths: list[str], limit: int | None = None) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    seen_identities: set[str] = set()
+
+    for report_path_str in report_paths:
+        report_path = Path(report_path_str)
+        if not report_path.is_absolute():
+            report_path = Path(project_root) / report_path
+        if not report_path.exists():
+            continue
+
+        report_entries = json.loads(report_path.read_text(encoding="utf-8"))
+        for entry in report_entries:
+            log_path_str = str(entry.get("log_path") or "").strip()
+            if not log_path_str:
+                continue
+            log_path = Path(log_path_str)
+            if not log_path.is_absolute():
+                log_path = Path(project_root) / log_path
+            if not log_path.exists():
+                continue
+
+            for record in _iter_latest_log_records(log_path):
+                if not _record_has_error(record):
+                    continue
+
+                output = record.get("output") or {}
+                row = {
+                    "dataset": entry.get("dataset") or record.get("dataset"),
+                    "strategy": entry.get("strategy") or record.get("strategy"),
+                    "model": entry.get("model") or record.get("model"),
+                    "sample_id": record.get("sample_id"),
+                    "db_id": record.get("db_id"),
+                    "question": record.get("question"),
+                    "gold_sql": record.get("gold_sql"),
+                    "predicted_sql": output.get("predicted_sql") or output.get("final_answer_sql") or record.get("predicted_sql"),
+                    "status": output.get("status", record.get("status")),
+                    "error_message": output.get("error_message") or record.get("error_message"),
+                    "evaluation": output.get("evaluation") or record.get("evaluation") or {},
+                    "reflection": output.get("reflection") or record.get("reflection"),
+                    "source_report": str(report_path),
+                    "source_log_path": str(log_path),
+                }
+                identity = analysis_identity(row)
+                if identity == "::::" or identity in seen_identities:
+                    continue
+                seen_identities.add(identity)
+                rows.append(row)
+                if limit is not None and len(rows) >= limit:
+                    return rows
+
     return rows
 
 
@@ -175,16 +305,34 @@ Your job is to read one failed Text-to-SQL sample and produce a compact, evidenc
 
 Rules:
 1. Do not invent fixed taxonomy labels from outside the case. Use short open-ended failure phrases.
-2. Name the first result-changing mistake as the primary failure mode.
-3. Secondary failure modes are optional and should only be included if they independently matter.
-4. Evidence must quote or closely paraphrase specific text from reflection, SQL mismatch, or evaluation_error.
-5. Return strict JSON only. No markdown, no commentary.
+2. Identify all independently result-changing concrete failure modes that materially contribute to the wrong result. Usually there are 1 to 3 modes.
+3. Failure-mode labels must be concrete SQL/debugging issues at the level of a repair action, such as wrong join path, missing extremum filter, extra output columns, wrong aggregation target, incorrect literal normalization, missing grouping, unnecessary cast, or incorrect set operation.
+4. Do not use the top-level mechanism labels as failure-mode labels. Never use reasoning_failure, insufficient_information, sql_construction_or_execution, evaluation_or_annotation_issue, or other_or_unclear inside weighted_failure_modes unless the case is truly too ambiguous and needs_human_review=true.
+5. Assign failure-mode weights that sum to 1.0 based on causal importance.
+6. Use these top-level mechanism labels exactly when classifying root cause source:
+     - reasoning_failure: the model had enough evidence but reasoned incorrectly.
+     - insufficient_information: the model/agent failed to retrieve or inspect enough schema, value, or execution evidence.
+     - sql_construction_or_execution: the main problem is malformed SQL, unsupported SQL, execution-only issue, or output formatting/construction failure.
+     - evaluation_or_annotation_issue: the prediction seems correct/equivalent but was marked wrong due to evaluation, gold SQL, or annotation mismatch.
+     - other_or_unclear: evidence is mixed or insufficient.
+7. Mechanism top-level weights must sum to 1.0. Mechanism subcategory weights must also sum to 1.0.
+8. Evidence must quote or closely paraphrase specific text from reflection, SQL mismatch, or evaluation_error.
+9. Return strict JSON only. No markdown, no commentary.
 
 Return this schema exactly:
 {
   "summary": "...",
+    "weighted_failure_modes": [
+        {"label": "...", "weight": 0.0}
+    ],
   "primary_failure_modes": ["..."],
   "secondary_failure_modes": ["..."],
+    "mechanism_top_levels": [
+        {"label": "reasoning_failure|insufficient_information|sql_construction_or_execution|evaluation_or_annotation_issue|other_or_unclear", "weight": 0.0}
+    ],
+    "mechanism_subcategories": [
+        {"parent_label": "reasoning_failure|insufficient_information|sql_construction_or_execution|evaluation_or_annotation_issue|other_or_unclear", "label": "...", "weight": 0.0}
+    ],
   "evidence_spans": [
     {"source": "reflection|sql_diff|evaluation_error", "text": "..."}
   ],
@@ -275,7 +423,7 @@ def parse_json_response(text: str) -> dict[str, Any]:
 
 
 def slugify_label(text: str) -> str:
-    value = re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+    value = re.sub(r"[^\w]+", "_", str(text).strip().lower(), flags=re.UNICODE).strip("_")
     return value or "uncategorized"
 
 
@@ -287,11 +435,106 @@ def ensure_list_of_strings(values: Any) -> list[str]:
     if not isinstance(values, list):
         return []
     result: list[str] = []
+    seen: set[str] = set()
     for value in values:
         text = str(value).strip()
-        if text:
+        normalized = normalize_label_key(text)
+        if text and normalized not in seen:
             result.append(text)
+            seen.add(normalized)
     return result
+
+
+def normalize_mechanism_top_level_label(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    normalized = normalize_label_key(text).replace("-", "_")
+    normalized = re.sub(r"\s+", "_", normalized)
+    return MECHANISM_TOP_LEVEL_ALIASES.get(normalized) or MECHANISM_TOP_LEVEL_ALIASES.get(text) or ""
+
+
+def normalize_weighted_items(
+    values: Any,
+    *,
+    allowed_labels: set[str] | None = None,
+    top_level: bool = False,
+    require_parent_label: bool = False,
+) -> list[dict[str, Any]]:
+    if not isinstance(values, list):
+        return []
+
+    raw_items: list[dict[str, Any]] = []
+    for value in values:
+        if isinstance(value, dict):
+            label = str(value.get("label") or "").strip()
+            parent_label = str(value.get("parent_label") or "").strip()
+            weight = value.get("weight", 0.0)
+        else:
+            label = str(value or "").strip()
+            parent_label = ""
+            weight = 1.0
+
+        if top_level:
+            label = normalize_mechanism_top_level_label(label)
+        if not label:
+            continue
+
+        if require_parent_label:
+            parent_label = normalize_mechanism_top_level_label(parent_label)
+            if not parent_label:
+                continue
+
+        if allowed_labels is not None and label not in allowed_labels:
+            continue
+
+        try:
+            numeric_weight = float(weight)
+        except (TypeError, ValueError):
+            numeric_weight = 0.0
+        if numeric_weight < 0:
+            numeric_weight = 0.0
+
+        raw_items.append(
+            {
+                "label": label,
+                "parent_label": parent_label,
+                "weight": numeric_weight,
+            }
+        )
+
+    if not raw_items:
+        return []
+
+    total = sum(item["weight"] for item in raw_items)
+    if total <= 0:
+        fallback_weight = 1.0 / len(raw_items)
+        for item in raw_items:
+            item["weight"] = fallback_weight
+    else:
+        for item in raw_items:
+            item["weight"] = item["weight"] / total
+
+    aggregated: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in raw_items:
+        key = (item["parent_label"], normalize_label_key(item["label"]))
+        if key not in aggregated:
+            aggregated[key] = {
+                "label": item["label"],
+                "parent_label": item["parent_label"],
+                "weight": 0.0,
+            }
+        aggregated[key]["weight"] += item["weight"]
+
+    normalized = sorted(
+        aggregated.values(),
+        key=lambda item: (-item["weight"], item["parent_label"], item["label"]),
+    )
+    total = sum(item["weight"] for item in normalized)
+    if total > 0:
+        for item in normalized:
+            item["weight"] = item["weight"] / total
+    return normalized
 
 
 def normalize_stage_a_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -314,10 +557,31 @@ def normalize_stage_a_payload(payload: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         confidence_value = 0.0
 
+    weighted_failure_modes = normalize_weighted_items(payload.get("weighted_failure_modes"))
+    mechanism_top_levels = normalize_weighted_items(
+        payload.get("mechanism_top_levels"),
+        allowed_labels=set(MECHANISM_TOP_LEVEL_ORDER),
+        top_level=True,
+    )
+    mechanism_subcategories = normalize_weighted_items(
+        payload.get("mechanism_subcategories"),
+        require_parent_label=True,
+    )
+
+    primary_failure_modes = ensure_list_of_strings(payload.get("primary_failure_modes"))
+    secondary_failure_modes = ensure_list_of_strings(payload.get("secondary_failure_modes"))
+    if not primary_failure_modes and weighted_failure_modes:
+        primary_failure_modes = [weighted_failure_modes[0]["label"]]
+    if not secondary_failure_modes and len(weighted_failure_modes) > 1:
+        secondary_failure_modes = [item["label"] for item in weighted_failure_modes[1:]]
+
     return {
         "summary": str(payload.get("summary", "")).strip(),
-        "primary_failure_modes": ensure_list_of_strings(payload.get("primary_failure_modes")),
-        "secondary_failure_modes": ensure_list_of_strings(payload.get("secondary_failure_modes")),
+        "weighted_failure_modes": weighted_failure_modes,
+        "primary_failure_modes": primary_failure_modes,
+        "secondary_failure_modes": secondary_failure_modes,
+        "mechanism_top_levels": mechanism_top_levels,
+        "mechanism_subcategories": mechanism_subcategories,
         "evidence_spans": normalized_evidence,
         "minimal_fix_direction": str(payload.get("minimal_fix_direction", "")).strip(),
         "confidence": max(0.0, min(confidence_value, 1.0)),
@@ -332,9 +596,22 @@ def load_existing_sample_analysis(path: Path) -> dict[str, dict[str, Any]]:
     existing: dict[str, dict[str, Any]] = {}
     for row in read_jsonl(path):
         identity = analysis_identity(row)
-        if identity != "::::":
+        if identity != "::::" and row.get("analysis_status") not in {"llm_error", "missing_reflection_explanation"}:
             existing[identity] = row
     return existing
+
+
+def infer_reflection_status(raw: dict[str, Any], explanation: str, reflection: dict[str, Any]) -> str:
+    status = str(raw.get("status") or "").strip().lower()
+    if status == "ok":
+        return "ok"
+    if status == "error":
+        return "error"
+    if explanation:
+        return "ok"
+    if reflection:
+        return "missing_explanation"
+    return "missing"
 
 
 def analyze_samples(
@@ -373,24 +650,11 @@ def analyze_samples(
             "gold_sql": raw.get("gold_sql"),
             "predicted_sql": raw.get("predicted_sql"),
             "evaluation": raw.get("evaluation"),
-            "reflection_status": raw.get("status"),
+            "reflection_status": infer_reflection_status(raw, explanation, reflection),
+            "reflection_explanation_missing": not bool(explanation),
             "reflection_error_message": raw.get("error_message"),
             "reflection_explanation": explanation,
         }
-
-        if not explanation:
-            return {
-                **base_row,
-                "analysis_status": "missing_reflection_explanation",
-                "summary": "",
-                "primary_failure_modes": [],
-                "secondary_failure_modes": [],
-                "evidence_spans": [],
-                "minimal_fix_direction": "",
-                "confidence": 0.0,
-                "needs_human_review": True,
-                "notes": raw.get("error_message") or "Reflection explanation missing.",
-            }
 
         try:
             system_prompt, user_prompt = build_stage_a_prompts(record)
@@ -406,8 +670,11 @@ def analyze_samples(
                 **base_row,
                 "analysis_status": "llm_error",
                 "summary": "",
+                "weighted_failure_modes": [],
                 "primary_failure_modes": [],
                 "secondary_failure_modes": [],
+                "mechanism_top_levels": [],
+                "mechanism_subcategories": [],
                 "evidence_spans": [],
                 "minimal_fix_direction": "",
                 "confidence": 0.0,
@@ -436,8 +703,10 @@ def build_stage_b_prompts(labels: list[str]) -> tuple[str, str]:
 Rules:
 1. Merge only genuinely similar labels.
 2. Do not over-merge labels with different repair actions.
-3. Each canonical mode must have a short label and a clear definition.
-4. Return strict JSON only.
+3. For concrete failure modes, prefer repair-action-level labels such as wrong join path, missing extremum filter, extra output columns, wrong aggregation target, or wrong literal normalization.
+4. Avoid collapsing concrete labels into broad umbrella labels such as reasoning_error, construction_error, evaluation_issue, or mismatch unless every merged variant truly shares one identical repair action.
+5. Each canonical mode must have a short label and a clear definition.
+6. Return strict JSON only.
 
 Return this schema exactly:
 {
@@ -488,17 +757,36 @@ def build_canonical_modes(
     chunk_size: int,
     resume: bool,
 ) -> list[dict[str, Any]]:
+    return build_canonical_modes_from_labels(
+        labels=sorted(
+            {
+                label
+                for row in sample_rows
+                if row.get("analysis_status") == "ok"
+                for label in row.get("primary_failure_modes", [])
+                + row.get("secondary_failure_modes", [])
+                + [item.get("label") for item in row.get("weighted_failure_modes", []) if item.get("label")]
+            }
+        ),
+        llm_client=llm_client,
+        output_path=output_path,
+        chunk_size=chunk_size,
+        resume=resume,
+        context_label="failure modes",
+    )
+
+
+def build_canonical_modes_from_labels(
+    labels: list[str],
+    llm_client: UnifiedLLMClient,
+    output_path: Path,
+    chunk_size: int,
+    resume: bool,
+    context_label: str,
+) -> list[dict[str, Any]]:
     if output_path.exists() and resume:
         return json.loads(output_path.read_text(encoding="utf-8"))
 
-    labels = sorted(
-        {
-            label
-            for row in sample_rows
-            if row.get("analysis_status") == "ok"
-            for label in row.get("primary_failure_modes", []) + row.get("secondary_failure_modes", [])
-        }
-    )
     if not labels:
         output_path.write_text("[]", encoding="utf-8")
         return []
@@ -506,6 +794,7 @@ def build_canonical_modes(
     first_pass_modes: list[dict[str, Any]] = []
     for label_chunk in chunk_list(labels, chunk_size):
         system_prompt, user_prompt = build_stage_b_prompts(label_chunk)
+        user_prompt = f"Context: {context_label}\n\n{user_prompt}"
         response = llm_client.generate(system_prompt, user_prompt, temperature=0.0)
         payload = parse_json_response(response.text)
         first_pass_modes.extend(normalize_canonical_payload(payload))
@@ -515,6 +804,7 @@ def build_canonical_modes(
     else:
         second_pass_input = sorted({mode["canonical_label"] for mode in first_pass_modes})
         system_prompt, user_prompt = build_stage_b_prompts(second_pass_input)
+        user_prompt = f"Context: {context_label}\n\n{user_prompt}"
         response = llm_client.generate(system_prompt, user_prompt, temperature=0.0)
         payload = parse_json_response(response.text)
         second_pass_modes = normalize_canonical_payload(payload)
@@ -522,6 +812,50 @@ def build_canonical_modes(
 
     output_path.write_text(json.dumps(merged_modes, ensure_ascii=False, indent=2), encoding="utf-8")
     return merged_modes
+
+
+def build_grouped_canonical_modes(
+    grouped_labels: dict[str, list[str]],
+    llm_client: UnifiedLLMClient,
+    output_path: Path,
+    chunk_size: int,
+    resume: bool,
+    context_label: str,
+) -> list[dict[str, Any]]:
+    if output_path.exists() and resume:
+        return json.loads(output_path.read_text(encoding="utf-8"))
+
+    all_modes: list[dict[str, Any]] = []
+    for parent_label, labels in sorted(grouped_labels.items()):
+        parent_output_path = output_path.parent / f".{slugify_label(parent_label)}_{output_path.name}"
+        modes = build_canonical_modes_from_labels(
+            labels=sorted(set(labels)),
+            llm_client=llm_client,
+            output_path=parent_output_path,
+            chunk_size=chunk_size,
+            resume=resume,
+            context_label=f"{context_label} under {parent_label}",
+        )
+        for mode in modes:
+            all_modes.append({**mode, "parent_label": parent_label})
+
+    output_path.write_text(json.dumps(all_modes, ensure_ascii=False, indent=2), encoding="utf-8")
+    return all_modes
+
+
+def collect_mechanism_subcategory_labels(rows: list[dict[str, Any]]) -> dict[str, list[str]]:
+    grouped_labels: dict[str, set[str]] = defaultdict(set)
+    for row in rows:
+        if row.get("analysis_status") != "ok":
+            continue
+        for item in row.get("mechanism_subcategories", []):
+            if not isinstance(item, dict):
+                continue
+            parent_label = normalize_mechanism_top_level_label(item.get("parent_label"))
+            label = str(item.get("label") or "").strip()
+            if parent_label and label:
+                grouped_labels[parent_label].add(label)
+    return {key: sorted(values) for key, values in grouped_labels.items()}
 
 
 def merge_mode_definitions(modes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -570,6 +904,7 @@ def merge_second_pass_modes(
 def apply_canonical_modes(
     sample_rows: list[dict[str, Any]],
     canonical_modes: list[dict[str, Any]],
+    canonical_mechanism_subcategory_modes: list[dict[str, Any]],
     output_path: Path,
 ) -> list[dict[str, Any]]:
     variant_map: dict[str, str] = {}
@@ -577,6 +912,15 @@ def apply_canonical_modes(
         variant_map[normalize_label_key(mode["canonical_label"])] = mode["canonical_label"]
         for variant in mode.get("merged_variants", []):
             variant_map[normalize_label_key(variant)] = mode["canonical_label"]
+
+    mechanism_variant_map: dict[tuple[str, str], str] = {}
+    for mode in canonical_mechanism_subcategory_modes:
+        parent_label = str(mode.get("parent_label") or "").strip()
+        if not parent_label:
+            continue
+        mechanism_variant_map[(parent_label, normalize_label_key(mode["canonical_label"]))] = mode["canonical_label"]
+        for variant in mode.get("merged_variants", []):
+            mechanism_variant_map[(parent_label, normalize_label_key(variant))] = mode["canonical_label"]
 
     remapped: list[dict[str, Any]] = []
     with output_path.open("w", encoding="utf-8") as out:
@@ -589,10 +933,64 @@ def apply_canonical_modes(
                 variant_map.get(normalize_label_key(label), label)
                 for label in row.get("secondary_failure_modes", [])
             ]
+
+            weighted_counter: dict[str, float] = defaultdict(float)
+            for item in row.get("weighted_failure_modes", []):
+                label = str(item.get("label") or "").strip()
+                if not label:
+                    continue
+                canonical_label = variant_map.get(normalize_label_key(label), label)
+                try:
+                    weight = float(item.get("weight", 0.0))
+                except (TypeError, ValueError):
+                    weight = 0.0
+                if weight > 0:
+                    weighted_counter[canonical_label] += weight
+
+            canonical_weighted_failure_modes = [
+                {"label": label, "weight": weight}
+                for label, weight in sorted(weighted_counter.items(), key=lambda pair: (-pair[1], pair[0]))
+            ]
+            total_weight = sum(item["weight"] for item in canonical_weighted_failure_modes)
+            if total_weight > 0:
+                for item in canonical_weighted_failure_modes:
+                    item["weight"] = item["weight"] / total_weight
+
+            mechanism_counter: dict[tuple[str, str], float] = defaultdict(float)
+            for item in row.get("mechanism_subcategories", []):
+                parent_label = normalize_mechanism_top_level_label(item.get("parent_label"))
+                label = str(item.get("label") or "").strip()
+                if not parent_label or not label:
+                    continue
+                canonical_label = mechanism_variant_map.get(
+                    (parent_label, normalize_label_key(label)),
+                    label,
+                )
+                try:
+                    weight = float(item.get("weight", 0.0))
+                except (TypeError, ValueError):
+                    weight = 0.0
+                if weight > 0:
+                    mechanism_counter[(parent_label, canonical_label)] += weight
+
+            canonical_mechanism_subcategories = [
+                {"parent_label": parent_label, "label": label, "weight": weight}
+                for (parent_label, label), weight in sorted(
+                    mechanism_counter.items(),
+                    key=lambda pair: (-pair[1], pair[0][0], pair[0][1]),
+                )
+            ]
+            mechanism_total_weight = sum(item["weight"] for item in canonical_mechanism_subcategories)
+            if mechanism_total_weight > 0:
+                for item in canonical_mechanism_subcategories:
+                    item["weight"] = item["weight"] / mechanism_total_weight
+
             mapped_row = {
                 **row,
                 "canonical_primary_failure_modes": canonical_primary,
                 "canonical_secondary_failure_modes": canonical_secondary,
+                "canonical_weighted_failure_modes": canonical_weighted_failure_modes,
+                "canonical_mechanism_subcategories": canonical_mechanism_subcategories,
             }
             out.write(json.dumps(mapped_row, ensure_ascii=False) + "\n")
             remapped.append(mapped_row)
@@ -619,8 +1017,61 @@ def top_modes(rows: list[dict[str, Any]], field_name: str, top_k: int = 15) -> l
     ]
 
 
+def top_weighted_modes(
+    rows: list[dict[str, Any]],
+    field_name: str,
+    top_k: int = 15,
+) -> list[dict[str, Any]]:
+    counter: Counter[str] = Counter()
+    coverage_counter: Counter[str] = Counter()
+    sample_ids_by_mode: dict[str, list[str]] = defaultdict(list)
+
+    for row in rows:
+        if row.get("analysis_status") != "ok":
+            continue
+        seen_in_row: set[str] = set()
+        for item in row.get(field_name, []):
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "").strip()
+            if not label:
+                continue
+            try:
+                weight = float(item.get("weight", 0.0))
+            except (TypeError, ValueError):
+                weight = 0.0
+            if weight <= 0:
+                continue
+
+            parent_label = str(item.get("parent_label") or "").strip()
+            key = f"{parent_label}::{label}" if parent_label else label
+            counter[key] += weight
+            if key not in seen_in_row:
+                coverage_counter[key] += 1
+                seen_in_row.add(key)
+                if len(sample_ids_by_mode[key]) < 5:
+                    sample_ids_by_mode[key].append(row["sample_id"])
+
+    results: list[dict[str, Any]] = []
+    for key, weight in counter.most_common(top_k):
+        if "::" in key:
+            parent_label, mode_label = key.split("::", 1)
+        else:
+            parent_label, mode_label = "", key
+        row = {
+            "mode": mode_label,
+            "weighted_count": round(weight, 4),
+            "row_coverage": coverage_counter[key],
+            "representative_sample_ids": sample_ids_by_mode[key],
+        }
+        if parent_label:
+            row["parent_label"] = parent_label
+        results.append(row)
+    return results
+
+
 def counts_by_dimension(rows: list[dict[str, Any]], dimension: str) -> dict[str, dict[str, int]]:
-    result: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    result: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     for row in rows:
         dimension_value = str(row.get(dimension) or "unknown")
         result[dimension_value]["total"] += 1
@@ -628,21 +1079,72 @@ def counts_by_dimension(rows: list[dict[str, Any]], dimension: str) -> dict[str,
             result[dimension_value]["analysis_ok"] += 1
         if row.get("reflection_status") == "ok":
             result[dimension_value]["reflection_ok"] += 1
-        if row.get("analysis_status") == "missing_reflection_explanation":
+        if row.get("reflection_explanation_missing") or row.get("analysis_status") == "missing_reflection_explanation":
             result[dimension_value]["missing_reflection_explanation"] += 1
         for label in row.get("canonical_primary_failure_modes", []):
             result[dimension_value][f"primary::{label}"] += 1
-    return {key: dict(value) for key, value in sorted(result.items())}
+        for item in row.get("canonical_weighted_failure_modes", []):
+            label = str(item.get("label") or "").strip()
+            if not label:
+                continue
+            try:
+                weight = float(item.get("weight", 0.0))
+            except (TypeError, ValueError):
+                weight = 0.0
+            if weight > 0:
+                result[dimension_value][f"weighted_failure::{label}"] += weight
+        for item in row.get("mechanism_top_levels", []):
+            label = normalize_mechanism_top_level_label(item.get("label"))
+            if not label:
+                continue
+            try:
+                weight = float(item.get("weight", 0.0))
+            except (TypeError, ValueError):
+                weight = 0.0
+            if weight > 0:
+                result[dimension_value][f"mechanism_top::{label}"] += weight
+        for item in row.get("canonical_mechanism_subcategories", []):
+            parent_label = normalize_mechanism_top_level_label(item.get("parent_label"))
+            label = str(item.get("label") or "").strip()
+            if not parent_label or not label:
+                continue
+            try:
+                weight = float(item.get("weight", 0.0))
+            except (TypeError, ValueError):
+                weight = 0.0
+            if weight > 0:
+                result[dimension_value][f"mechanism_sub::{parent_label}::{label}"] += weight
+    return {
+        key: {
+            metric: round(value, 4) if isinstance(value, float) and not float(value).is_integer() else int(value)
+            for metric, value in sorted(metrics.items())
+        }
+        for key, metrics in sorted(result.items())
+    }
 
 
-def build_report_json(rows: list[dict[str, Any]], canonical_modes: list[dict[str, Any]]) -> dict[str, Any]:
+def build_report_json(
+    rows: list[dict[str, Any]],
+    canonical_modes: list[dict[str, Any]],
+    canonical_mechanism_subcategory_modes: list[dict[str, Any]],
+) -> dict[str, Any]:
     total_rows = len(rows)
     reflection_ok = sum(1 for row in rows if row.get("reflection_status") == "ok")
     analysis_ok = sum(1 for row in rows if row.get("analysis_status") == "ok")
     missing_reflection = sum(
-        1 for row in rows if row.get("analysis_status") == "missing_reflection_explanation"
+        1 for row in rows if row.get("reflection_explanation_missing") or row.get("analysis_status") == "missing_reflection_explanation"
     )
     llm_errors = sum(1 for row in rows if row.get("analysis_status") == "llm_error")
+    multi_failure_mode_rows = sum(
+        1
+        for row in rows
+        if row.get("analysis_status") == "ok" and len(row.get("canonical_weighted_failure_modes", [])) > 1
+    )
+    multi_mechanism_rows = sum(
+        1
+        for row in rows
+        if row.get("analysis_status") == "ok" and len(row.get("mechanism_top_levels", [])) > 1
+    )
 
     return {
         "generated_at": datetime.now().isoformat(),
@@ -652,15 +1154,22 @@ def build_report_json(rows: list[dict[str, Any]], canonical_modes: list[dict[str
             "analysis_ok": analysis_ok,
             "missing_reflection_explanation": missing_reflection,
             "analysis_llm_error": llm_errors,
+            "rows_with_multiple_weighted_failure_modes": multi_failure_mode_rows,
+            "rows_with_multiple_mechanism_top_levels": multi_mechanism_rows,
         },
         "canonical_mode_count": len(canonical_modes),
+        "canonical_mechanism_subcategory_mode_count": len(canonical_mechanism_subcategory_modes),
         "top_primary_modes": top_modes(rows, "canonical_primary_failure_modes"),
         "top_secondary_modes": top_modes(rows, "canonical_secondary_failure_modes"),
+        "top_weighted_failure_modes": top_weighted_modes(rows, "canonical_weighted_failure_modes"),
+        "top_mechanism_top_levels": top_weighted_modes(rows, "mechanism_top_levels"),
+        "top_mechanism_subcategories": top_weighted_modes(rows, "canonical_mechanism_subcategories"),
         "by_strategy": counts_by_dimension(rows, "strategy"),
         "by_model": counts_by_dimension(rows, "model"),
         "by_difficulty": counts_by_dimension(rows, "difficulty"),
         "by_db": counts_by_dimension(rows, "db_id"),
         "canonical_modes": canonical_modes,
+        "canonical_mechanism_subcategory_modes": canonical_mechanism_subcategory_modes,
     }
 
 
@@ -675,17 +1184,21 @@ Rules:
     compact_report = {
         "summary": report_json["summary"],
         "top_primary_modes": report_json["top_primary_modes"][:12],
+        "top_weighted_failure_modes": report_json["top_weighted_failure_modes"][:12],
+        "top_mechanism_top_levels": report_json["top_mechanism_top_levels"][:12],
+        "top_mechanism_subcategories": report_json["top_mechanism_subcategories"][:12],
         "by_strategy": report_json["by_strategy"],
         "by_model": report_json["by_model"],
         "by_difficulty": report_json["by_difficulty"],
     }
     user_prompt = f"""Write a concise markdown report with these sections:
 1. Coverage
-2. Top Failure Modes
-3. Strategy Differences
-4. Model Differences
-5. Difficulty Differences
-6. Recommended Next Fixes
+2. Weighted Failure Modes
+3. Mechanism Categories
+4. Strategy Differences
+5. Model Differences
+6. Difficulty Differences
+7. Recommended Next Fixes
 
 Statistics:
 {json.dumps(compact_report, ensure_ascii=False, indent=2)}"""
@@ -705,8 +1218,11 @@ def write_markdown_report(
             "## Coverage",
             json.dumps(report_json["summary"], ensure_ascii=False, indent=2),
             "",
-            "## Top Primary Modes",
-            json.dumps(report_json["top_primary_modes"], ensure_ascii=False, indent=2),
+            "## Top Weighted Failure Modes",
+            json.dumps(report_json["top_weighted_failure_modes"], ensure_ascii=False, indent=2),
+            "",
+            "## Top Mechanism Categories",
+            json.dumps(report_json["top_mechanism_top_levels"], ensure_ascii=False, indent=2),
         ]
         output_path.write_text("\n".join(lines), encoding="utf-8")
         return
@@ -722,7 +1238,13 @@ def main() -> None:
     path_config = load_yaml(args.path_config)
     output_dir = ensure_output_dir(args.output_dir)
 
-    input_rows = read_jsonl(Path(args.input), args.max_records)
+    if not args.input and not args.reports:
+        raise ValueError("Either --input or --reports must be provided.")
+
+    if args.reports:
+        input_rows = load_rows_from_reports(args.reports, args.max_records)
+    else:
+        input_rows = read_jsonl(Path(args.input), args.max_records)
     parsed_records = enrich_records(input_rows, path_config, config)
 
     llm_client = UnifiedLLMClient(model_name=args.analysis_model, config=config)
@@ -730,6 +1252,7 @@ def main() -> None:
 
     sample_analysis_path = output_dir / "sample_analysis.jsonl"
     canonical_modes_path = output_dir / "canonical_modes.json"
+    canonical_mechanism_modes_path = output_dir / "canonical_mechanism_subcategories.json"
     remapped_path = output_dir / "sample_analysis_canonical.jsonl"
     report_json_path = output_dir / "analysis_report.json"
     report_md_path = output_dir / "analysis_report.md"
@@ -748,8 +1271,21 @@ def main() -> None:
         args.label_chunk_size,
         args.resume,
     )
-    remapped_rows = apply_canonical_modes(sample_rows, canonical_modes, remapped_path)
-    report_json = build_report_json(remapped_rows, canonical_modes)
+    canonical_mechanism_modes = build_grouped_canonical_modes(
+        grouped_labels=collect_mechanism_subcategory_labels(sample_rows),
+        llm_client=llm_client,
+        output_path=canonical_mechanism_modes_path,
+        chunk_size=args.label_chunk_size,
+        resume=args.resume,
+        context_label="mechanism subcategories",
+    )
+    remapped_rows = apply_canonical_modes(
+        sample_rows,
+        canonical_modes,
+        canonical_mechanism_modes,
+        remapped_path,
+    )
+    report_json = build_report_json(remapped_rows, canonical_modes, canonical_mechanism_modes)
     report_json_path.write_text(json.dumps(report_json, ensure_ascii=False, indent=2), encoding="utf-8")
     write_markdown_report(report_json, llm_client, report_md_path, args.skip_llm_summary)
 
@@ -757,10 +1293,12 @@ def main() -> None:
         json.dumps(
             {
                 "input_path": args.input,
+                "report_paths": args.reports,
                 "output_dir": str(output_dir),
                 "max_workers": max_workers,
                 "sample_analysis_path": str(sample_analysis_path),
                 "canonical_modes_path": str(canonical_modes_path),
+                "canonical_mechanism_modes_path": str(canonical_mechanism_modes_path),
                 "remapped_path": str(remapped_path),
                 "report_json_path": str(report_json_path),
                 "report_md_path": str(report_md_path),

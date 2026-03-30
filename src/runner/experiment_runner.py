@@ -114,7 +114,8 @@ class ExperimentRunner:
         log_path = self.log_writer.get_log_path(
             exp_config.dataset,
             exp_config.strategy,
-            exp_config.model
+            exp_config.model,
+            task_id=exp_config.task_id,
         )
         
         # Check for resume
@@ -222,6 +223,7 @@ class ExperimentRunner:
                 "dataset": exp_config.dataset,
                 "strategy": exp_config.strategy,
                 "model": exp_config.model,
+                "task_id": exp_config.task_id,
                 "sample_id": sample.sample_id,
                 "db_id": sample.db_id,
                 "question": sample.question,

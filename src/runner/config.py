@@ -14,6 +14,7 @@ class ExperimentConfig:
     dataset: str
     strategy: str
     model: str
+    task_id: Optional[str] = None
     n_per_difficulty: Optional[int] = None
     difficulties: Optional[list[str]] = None
     sample_ids: Optional[list[str]] = None

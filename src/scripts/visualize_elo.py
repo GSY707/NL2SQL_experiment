@@ -118,6 +118,13 @@ STRATEGY_DISPLAY_NAMES: dict[str, str] = {
     "framework_vanna":       "Vanna Framework",
 }
 
+MODEL_DISPLAY_NAMES: dict[str, str] = {
+    "LongCat-Flash-Lite": "LongCat Flash-Lite",
+    "gemini-2.0-flash-lite": "Gemini 2.0 FL",
+    "gemini-2.5-flash-lite": "Gemini 2.5 FL",
+    "gemini-3.1-flash-lite-preview": "Gemini 3.1 FL",
+}
+
 # 折线颜色循环（每条策略线使用不同颜色）
 LINE_COLORS = [
     "#1f77b4",  # 蓝
@@ -186,7 +193,10 @@ def perf_elo_to_accuracy(
 
 def build_model_tick_labels(sorted_models: list[tuple[str, float]]) -> list[str]:
     """构造 x 轴标签，显示模型名与对应的 Arena ELO。"""
-    return [f"{model}\nELO {int(round(elo))}" for model, elo in sorted_models]
+    return [
+        f"{MODEL_DISPLAY_NAMES.get(model, model)}\nELO {int(round(elo))}"
+        for model, elo in sorted_models
+    ]
 
 
 def build_annotation_layout(
@@ -482,7 +492,7 @@ def plot_elo_chart(
     if not strategy_data:
         raise ValueError("没有可绘制的策略数据。")
 
-    fig, ax = plt.subplots(figsize=(13, 7))
+    fig, ax = plt.subplots(figsize=(14.5, 7.5))
 
     # 收集所有出现在图中的模型及其 ELO
     plotted_models: dict[str, float] = {}

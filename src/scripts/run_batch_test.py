@@ -120,6 +120,7 @@ def run_single_experiment(
     dataset: str,
     model: str,
     strategy: str,
+    task_id: str | None,
     n_samples: int,
     difficulties: list[str] | None,
     resume: bool,
@@ -142,7 +143,7 @@ def run_single_experiment(
         logger.info(f"[START] {exp_id}")
 
         if not resume:
-            log_path = runner.log_writer.get_log_path(dataset, strategy, model)
+            log_path = runner.log_writer.get_log_path(dataset, strategy, model, task_id=task_id)
             if os.path.exists(log_path):
                 os.remove(log_path)
                 logger.info(f"[RESET] Removed existing log for clean rerun: {log_path}")
@@ -151,6 +152,7 @@ def run_single_experiment(
             dataset=dataset,
             strategy=strategy,
             model=model,
+            task_id=task_id,
             n_per_difficulty=n_samples,
             difficulties=difficulties,
             seed=SEED,
@@ -183,6 +185,7 @@ def run_single_experiment(
             "dataset": dataset,
             "model": model,
             "strategy": strategy,
+            "task_id": task_id,
             "status": run_status,
             "total": total,
             "completed": completed,
@@ -242,6 +245,7 @@ def run_single_experiment(
             "dataset": dataset,
             "model": model,
             "strategy": strategy,
+            "task_id": task_id,
             "status": "error",
             "error": str(e),
             "elapsed_seconds": round(elapsed, 1),
@@ -440,6 +444,8 @@ def main():
                         help="High-concurrency mode for bulk testing (not Vertex/GCP batch prediction)")
     parser.add_argument("--resume", action="store_true",
                         help="Resume from existing per-day logs (default: rerun all samples)")
+    parser.add_argument("--task-id", default=None,
+                        help="Stable task identifier for cross-date resume; when set, logs use task-based filenames instead of per-day filenames")
     parser.add_argument("--verbose", action="store_true",
                         help="Enable verbose module logs and per-sample progress output")
     args = parser.parse_args()
@@ -496,6 +502,7 @@ def main():
     print(f"Max workers: {max_workers}")
     print(f"Batch mode: {'ON' if args.batch else 'OFF'}")
     print(f"Resume mode: {'ON' if args.resume else 'OFF (force rerun)'}")
+    print(f"Task ID: {args.task_id if args.task_id else 'none (per-day logs)'}")
     print(f"Console verbosity: {'VERBOSE' if args.verbose else 'COMPACT'}")
     if args.batch:
         print("Note: --batch only increases parallelism. Use src.scripts.run_vertex_batch_submit for true Vertex batch jobs.")
@@ -537,7 +544,7 @@ def main():
         for dataset, model, strat in experiments:
             future = executor.submit(
                 run_single_experiment,
-                runner, dataset, model, strat, args.samples,
+                runner, dataset, model, strat, args.task_id, args.samples,
                 difficulties,
                 args.resume,
                 concurrency_semaphores,
