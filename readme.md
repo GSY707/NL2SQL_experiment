@@ -273,6 +273,61 @@ python -m src.scripts.merge_reports \
 - 对相同 (数据集/模型/策略) 的重复条目，按 `total`（样本数）加权平均执行准确率和各难度准确率。
 - 输出的 `.json` 文件可直接作为 `visualize_elo.py` 的输入。
 
+#### 8. 汇总全部历史测试并生成固定报告 / 图表
+
+使用 [src/scripts/generate_historical_report.py](src/scripts/generate_historical_report.py) 可以扫描 `log/experiments/` 和 `log/reports/` 下的历史测试数据，按同一条测试 `(dataset, strategy, model, sample_id)` 取最新记录，自动更新项目根目录 `report/` 下的统一报告、样本级清单和分析图。
+
+```bash
+# 使用默认路径，自动更新 report/
+python -m src.scripts.generate_historical_report
+
+# 指定输出目录
+python -m src.scripts.generate_historical_report \
+  --output-dir report
+
+# 跳过旧日志 evaluation 补算（更快，但兼容性较弱）
+python -m src.scripts.generate_historical_report \
+  --skip-backfill-evaluation
+
+# 指定旧 analysis 目录或其父目录，作为已有 canonical/backfill 标注增强源
+python -m src.scripts.generate_historical_report \
+  --analysis-source-dir log/reports/merged_analysis_20260331_current_plus_20260324_3strategies
+
+# 若失败样本缺少已完成的 reflection / canonical attribution，自动补跑并继续生成图表
+python -m src.scripts.generate_historical_report \
+  --auto-complete-reflection-analysis \
+  --auto-analysis-model deepseek-chat
+```
+
+输出说明：
+- `report/historical_test_report.json`：统一汇总结果
+- `report/historical_test_report.md`：可读报告
+- `report/latest_sample_records.jsonl`：样本级最新记录清单
+- `report/charts/`：自动生成的热力图、排行榜、ELO 图、效率图、难样本图、错误集中度图
+- `report/reflection_analysis/analysis_manifest.json`：按 `(dataset, strategy, model)` 汇总的错误分析清单
+- `report/reflection_analysis/error_analysis_records.jsonl`：全部失败测试的统一错误分析记录
+- `report/reflection_analysis/`：按数据集拆分的样本错误率图、全局/分数据集错误分布图、归因来源覆盖率图
+- `log/reports/auto_reflection_analysis_*/`：自动补跑缺失 reflection / canonical attribution 时生成的中间分析目录
+
+补充说明：
+- 错误分析图现在以 `report/latest_sample_records.jsonl` 为主数据源，覆盖当前仓库全部历史测试数据，不再只依赖某个单独的 spider 分析目录。
+- 若 `log/reports/` 下存在旧的 `wrong_runs_backfill.jsonl` / `sample_analysis_canonical.jsonl`，脚本会自动把这些 Canonical 标注合并进来；未覆盖到的失败样本会回退到日志启发式归因，并在 `family_source_coverage.png`、`mechanism_source_coverage.png` 中显示覆盖率。
+- 若启用 `--auto-complete-reflection-analysis`，脚本会先检查失败样本中哪些缺少已完成的 reflection / canonical attribution：
+  - 已有旧 backfill reflection 的样本会直接复用。
+  - 原始日志里已有 reflection explanation 的样本会直接送入归因。
+  - 仍缺 reflection 且满足项目 debug reflection 条件的样本，会按现有 `backfill_reflection_from_reports.py` 同款逻辑自动补跑 reflection。
+  - 完成后再按 `analyze_reflections_with_llm.py` 的现有 Stage A/B/C 流程自动生成 canonical 归因目录，并把它并入最终绘图。
+- 自动生成的错误分析图包括：
+  - 按数据集拆分的样本错误率排序图（按错误类型 / 模型 / 策略 / 高层机制 / 按模型分区）
+  - 全项目聚合 + 分数据集的错误分布堆叠图
+  - 全项目聚合 + 分数据集的高层机制分布堆叠图
+  - 错误大类 / 高层机制的归因来源覆盖率图
+- 若你只想保留总榜、热力图等基础汇总图，可使用 `--skip-reflection-analysis-charts` 跳过这部分。
+- 自动补跑会触发真实 LLM 调用，耗时和 token 成本明显高于只消费已有分析目录，因此默认关闭，需要显式传入 `--auto-complete-reflection-analysis`。
+- 若你需要先生成新的 Canonical 标注输入数据，仍可使用现有链路：
+  - `src/scripts/backfill_reflection_from_reports.py`
+  - `src/scripts/analyze_reflections_with_llm.py`
+
 ### CLI 参数说明
 
 | 参数 | 说明 | 示例值 |

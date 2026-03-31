@@ -45,11 +45,12 @@ DEFAULT_STRATEGY_ORDER = [
     "baseline_direct",
     "baseline_fewshot",
     "baseline_fewshot_pro",
-    "workflow",
+    "baseline_cot",
     "self_correction",
+    "workflow",
     "agent_heuristic",
     "agent_multi_role",
-    "baseline_cot",
+    "framework_vanna",
 ]
 
 STRATEGY_SHORT_LABELS = {
@@ -61,6 +62,7 @@ STRATEGY_SHORT_LABELS = {
     "agent_heuristic": "Agent",
     "agent_multi_role": "多角色",
     "baseline_cot": "思维链",
+    "framework_vanna": "Vanna",
 }
 
 DEFAULT_REPORT_PATHS = [
@@ -102,6 +104,7 @@ ERROR_FAMILY_COLORS = {
 WEIGHTED_FIELD_NAMES = {
     "weighted_failure_modes",
     "canonical_weighted_failure_modes",
+    "error_family_weights",
     "mechanism_top_levels",
     "mechanism_subcategories",
     "canonical_mechanism_subcategories",
@@ -144,6 +147,7 @@ def parse_args() -> argparse.Namespace:
             "canonical_primary_failure_modes",
             "canonical_secondary_failure_modes",
             "canonical_weighted_failure_modes",
+            "error_family_weights",
         ],
         default="canonical_weighted_failure_modes",
         help="Which error field to use for the stacked distribution",
@@ -586,7 +590,7 @@ def main() -> None:
         default_label=default_label,
     )
 
-    if args.field == "canonical_weighted_failure_modes":
+    if args.field in {"canonical_weighted_failure_modes", "error_family_weights"}:
         chart_title = "各模型各策略错误率构成（按加权错误原因）"
         subtitle = "每个柱子代表一个模型-策略组合；柱内颜色表示各错误大类对总测试样本错误率的加权贡献；柱顶显示 错误数/总数 与总错误率"
     elif args.field == "canonical_secondary_failure_modes":

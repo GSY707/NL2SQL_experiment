@@ -5,6 +5,8 @@ keys.yaml
 data/
 任务归档/
 ongoing_tasks/
+report/
+report_validation_auto_upgrade/
 
 # 其他
 note.md

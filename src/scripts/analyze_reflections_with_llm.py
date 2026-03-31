@@ -1233,6 +1233,96 @@ def write_markdown_report(
     output_path.write_text(response.text, encoding="utf-8")
 
 
+def run_reflection_analysis_rows(
+    *,
+    rows: list[dict[str, Any]],
+    config: dict[str, Any],
+    path_config: dict[str, Any],
+    output_dir: Path,
+    analysis_model: str = DEFAULT_ANALYSIS_MODEL,
+    max_workers: int | None = None,
+    label_chunk_size: int = DEFAULT_LABEL_CHUNK_SIZE,
+    resume: bool = False,
+    skip_llm_summary: bool = True,
+) -> dict[str, Any]:
+    output_dir = ensure_output_dir(str(output_dir))
+
+    sample_analysis_path = output_dir / "sample_analysis.jsonl"
+    canonical_modes_path = output_dir / "canonical_modes.json"
+    canonical_mechanism_modes_path = output_dir / "canonical_mechanism_subcategories.json"
+    remapped_path = output_dir / "sample_analysis_canonical.jsonl"
+    report_json_path = output_dir / "analysis_report.json"
+    report_md_path = output_dir / "analysis_report.md"
+
+    if not rows:
+        empty_report = build_report_json([], [], [])
+        sample_analysis_path.write_text("", encoding="utf-8")
+        canonical_modes_path.write_text("[]", encoding="utf-8")
+        canonical_mechanism_modes_path.write_text("[]", encoding="utf-8")
+        remapped_path.write_text("", encoding="utf-8")
+        report_json_path.write_text(json.dumps(empty_report, ensure_ascii=False, indent=2), encoding="utf-8")
+        report_md_path.write_text("# Reflection 完整分析报告\n", encoding="utf-8")
+        return {
+            "output_dir": str(output_dir),
+            "max_workers": 0,
+            "sample_analysis_path": str(sample_analysis_path),
+            "canonical_modes_path": str(canonical_modes_path),
+            "canonical_mechanism_modes_path": str(canonical_mechanism_modes_path),
+            "remapped_path": str(remapped_path),
+            "report_json_path": str(report_json_path),
+            "report_md_path": str(report_md_path),
+            "summary": empty_report["summary"],
+        }
+
+    parsed_records = enrich_records(rows, path_config, config)
+    llm_client = UnifiedLLMClient(model_name=analysis_model, config=config)
+    resolved_max_workers = max_workers or get_concurrency_limit(analysis_model, False)
+
+    sample_rows = analyze_samples(
+        parsed_records,
+        llm_client,
+        sample_analysis_path,
+        resume,
+        resolved_max_workers,
+    )
+    canonical_modes = build_canonical_modes(
+        sample_rows,
+        llm_client,
+        canonical_modes_path,
+        label_chunk_size,
+        resume,
+    )
+    canonical_mechanism_modes = build_grouped_canonical_modes(
+        grouped_labels=collect_mechanism_subcategory_labels(sample_rows),
+        llm_client=llm_client,
+        output_path=canonical_mechanism_modes_path,
+        chunk_size=label_chunk_size,
+        resume=resume,
+        context_label="mechanism subcategories",
+    )
+    remapped_rows = apply_canonical_modes(
+        sample_rows,
+        canonical_modes,
+        canonical_mechanism_modes,
+        remapped_path,
+    )
+    report_json = build_report_json(remapped_rows, canonical_modes, canonical_mechanism_modes)
+    report_json_path.write_text(json.dumps(report_json, ensure_ascii=False, indent=2), encoding="utf-8")
+    write_markdown_report(report_json, llm_client, report_md_path, skip_llm_summary)
+
+    return {
+        "output_dir": str(output_dir),
+        "max_workers": resolved_max_workers,
+        "sample_analysis_path": str(sample_analysis_path),
+        "canonical_modes_path": str(canonical_modes_path),
+        "canonical_mechanism_modes_path": str(canonical_mechanism_modes_path),
+        "remapped_path": str(remapped_path),
+        "report_json_path": str(report_json_path),
+        "report_md_path": str(report_md_path),
+        "summary": report_json["summary"],
+    }
+
+
 def main() -> None:
     args = parse_args()
     config = load_yaml(args.config)
@@ -1247,64 +1337,24 @@ def main() -> None:
         input_rows = load_rows_from_reports(args.reports, args.max_records, error_resolver=error_resolver)
     else:
         input_rows = read_jsonl(Path(args.input), args.max_records)
-    parsed_records = enrich_records(input_rows, path_config, config)
-
-    llm_client = UnifiedLLMClient(model_name=args.analysis_model, config=config)
-    max_workers = args.max_workers or get_concurrency_limit(args.analysis_model, False)
-
-    sample_analysis_path = output_dir / "sample_analysis.jsonl"
-    canonical_modes_path = output_dir / "canonical_modes.json"
-    canonical_mechanism_modes_path = output_dir / "canonical_mechanism_subcategories.json"
-    remapped_path = output_dir / "sample_analysis_canonical.jsonl"
-    report_json_path = output_dir / "analysis_report.json"
-    report_md_path = output_dir / "analysis_report.md"
-
-    sample_rows = analyze_samples(
-        parsed_records,
-        llm_client,
-        sample_analysis_path,
-        args.resume,
-        max_workers,
-    )
-    canonical_modes = build_canonical_modes(
-        sample_rows,
-        llm_client,
-        canonical_modes_path,
-        args.label_chunk_size,
-        args.resume,
-    )
-    canonical_mechanism_modes = build_grouped_canonical_modes(
-        grouped_labels=collect_mechanism_subcategory_labels(sample_rows),
-        llm_client=llm_client,
-        output_path=canonical_mechanism_modes_path,
-        chunk_size=args.label_chunk_size,
+    result = run_reflection_analysis_rows(
+        rows=input_rows,
+        config=config,
+        path_config=path_config,
+        output_dir=output_dir,
+        analysis_model=args.analysis_model,
+        max_workers=args.max_workers,
+        label_chunk_size=args.label_chunk_size,
         resume=args.resume,
-        context_label="mechanism subcategories",
+        skip_llm_summary=args.skip_llm_summary,
     )
-    remapped_rows = apply_canonical_modes(
-        sample_rows,
-        canonical_modes,
-        canonical_mechanism_modes,
-        remapped_path,
-    )
-    report_json = build_report_json(remapped_rows, canonical_modes, canonical_mechanism_modes)
-    report_json_path.write_text(json.dumps(report_json, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_markdown_report(report_json, llm_client, report_md_path, args.skip_llm_summary)
 
     print(
         json.dumps(
             {
                 "input_path": args.input,
                 "report_paths": args.reports,
-                "output_dir": str(output_dir),
-                "max_workers": max_workers,
-                "sample_analysis_path": str(sample_analysis_path),
-                "canonical_modes_path": str(canonical_modes_path),
-                "canonical_mechanism_modes_path": str(canonical_mechanism_modes_path),
-                "remapped_path": str(remapped_path),
-                "report_json_path": str(report_json_path),
-                "report_md_path": str(report_md_path),
-                "summary": report_json["summary"],
+                **result,
             },
             ensure_ascii=False,
             indent=2,

@@ -378,18 +378,164 @@ def process_target(
     }
 
 
+def read_backfill_rows(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            rows.append(json.loads(line))
+    return rows
+
+
+def run_reflection_backfill_targets(
+    *,
+    targets: list[BackfillTarget],
+    config: dict[str, Any],
+    path_config: dict[str, Any],
+    output_path: Path,
+    resume: bool = False,
+    max_workers: int | None = None,
+    reflection_model_override: str | None = None,
+) -> dict[str, Any]:
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    enabled_targets = [
+        target for target in targets
+        if is_reflection_enabled(target.strategy, config)
+    ]
+
+    sample_maps = load_samples_by_dataset(
+        {target.dataset for target in enabled_targets},
+        path_config,
+        config,
+    )
+    evaluator = Evaluator(path_config)
+    evaluated_targets, evaluation_stats = evaluate_targets(enabled_targets, sample_maps, evaluator)
+
+    completed_sample_ids = load_completed_sample_ids(output_path) if resume else set()
+    if completed_sample_ids:
+        evaluated_targets = [
+            (target, refreshed_eval)
+            for target, refreshed_eval in evaluated_targets
+            if target_identity(target.dataset, target.strategy, target.model, target.sample_id)
+            not in completed_sample_ids
+        ]
+
+    if not evaluated_targets:
+        return {
+            "output_path": str(output_path),
+            "discovered_count": len(targets),
+            "enabled_count": len(enabled_targets),
+            "target_count": 0,
+            "resumed_existing": len(completed_sample_ids),
+            "max_workers": 0,
+            "processed": 0,
+            "missing_sample": 0,
+            "execution_correct": evaluation_stats["execution_correct"],
+            "execution_wrong": evaluation_stats["execution_wrong"],
+            "reflection_success": 0,
+            "reflection_no_explanation": 0,
+            "reflection_missing": 0,
+            "error": 0,
+            "rows": read_backfill_rows(output_path),
+        }
+
+    stats = Counter()
+    file_lock = threading.Lock()
+
+    concurrency_groups = {
+        get_concurrency_group(reflection_model_override or target.model)
+        for target, _ in evaluated_targets
+    }
+    concurrency_semaphores: dict[str, threading.Semaphore] = {}
+    for group in concurrency_groups:
+        if group.startswith("gemini::"):
+            model_name = group.split("::", 1)[1]
+            concurrency_semaphores[group] = threading.Semaphore(get_concurrency_limit(model_name))
+        else:
+            group_model = group.split("::", 1)[-1] if "::" in group else group
+            concurrency_semaphores[group] = threading.Semaphore(get_concurrency_limit(group_model))
+
+    resolved_max_workers = max_workers or max(
+        1,
+        sum(semaphore._value for semaphore in concurrency_semaphores.values()),
+    )
+
+    def run_with_limit(target: BackfillTarget, refreshed_eval: Any) -> dict[str, Any]:
+        reflection_model = reflection_model_override or target.model
+        group = get_concurrency_group(reflection_model)
+        semaphore = concurrency_semaphores[group]
+        semaphore.acquire()
+        try:
+            return process_target(target, refreshed_eval, sample_maps, config, reflection_model_override)
+        finally:
+            semaphore.release()
+
+    mode = "a" if output_path.exists() and resume else "w"
+    with output_path.open(mode, encoding="utf-8") as out:
+        with ThreadPoolExecutor(max_workers=resolved_max_workers) as executor:
+            futures = [
+                executor.submit(run_with_limit, target, refreshed_eval)
+                for target, refreshed_eval in evaluated_targets
+            ]
+            for future in as_completed(futures):
+                record = future.result()
+                with file_lock:
+                    out.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    out.flush()
+
+                stats["processed"] += 1
+                if record.get("status") == "missing_sample":
+                    stats["missing_sample"] += 1
+                elif record.get("status") == "error":
+                    stats["error"] += 1
+                else:
+                    reflection = record.get("reflection")
+                    if reflection and reflection.get("explanation"):
+                        stats["reflection_success"] += 1
+                    elif reflection is None:
+                        stats["reflection_missing"] += 1
+                    else:
+                        stats["reflection_no_explanation"] += 1
+
+    return {
+        "output_path": str(output_path),
+        "discovered_count": len(targets),
+        "enabled_count": len(enabled_targets),
+        "target_count": len(evaluated_targets),
+        "resumed_existing": len(completed_sample_ids),
+        "max_workers": resolved_max_workers,
+        "processed": stats["processed"],
+        "missing_sample": stats["missing_sample"],
+        "execution_correct": evaluation_stats["execution_correct"],
+        "execution_wrong": evaluation_stats["execution_wrong"],
+        "reflection_success": stats["reflection_success"],
+        "reflection_no_explanation": stats["reflection_no_explanation"],
+        "reflection_missing": stats["reflection_missing"],
+        "error": stats["error"],
+        "rows": read_backfill_rows(output_path),
+    }
+
+
 def main() -> None:
     args = parse_args()
     config = load_yaml(args.config)
     path_config = load_yaml(args.path_config)
 
-    targets = [
-        target for target in discover_targets(args)
+    targets = discover_targets(args)
+
+    enabled_targets = [
+        target for target in targets
         if is_reflection_enabled(target.strategy, config)
     ]
-    sample_maps = load_samples_by_dataset({target.dataset for target in targets}, path_config, config)
+    sample_maps = load_samples_by_dataset({target.dataset for target in enabled_targets}, path_config, config)
     evaluator = Evaluator(path_config)
-    evaluated_targets, evaluation_stats = evaluate_targets(targets, sample_maps, evaluator)
+    evaluated_targets, evaluation_stats = evaluate_targets(enabled_targets, sample_maps, evaluator)
 
     counts = Counter()
     for target, _evaluation in evaluated_targets:
@@ -401,6 +547,7 @@ def main() -> None:
                 {
                     "mode": "dry_run",
                     "discovered_count": len(targets),
+                    "enabled_count": len(enabled_targets),
                     "target_count": len(evaluated_targets),
                     "execution_correct": evaluation_stats["execution_correct"],
                     "execution_wrong": evaluation_stats["execution_wrong"],
@@ -427,103 +574,17 @@ def main() -> None:
         return
 
     output_path = resolve_path(args.output) if args.output else default_output_path()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    completed_sample_ids = load_completed_sample_ids(output_path) if args.resume else set()
-    if completed_sample_ids:
-        evaluated_targets = [
-            (target, refreshed_eval)
-            for target, refreshed_eval in evaluated_targets
-            if target_identity(target.dataset, target.strategy, target.model, target.sample_id)
-            not in completed_sample_ids
-        ]
-
-    if not evaluated_targets:
-        print(
-            json.dumps(
-                {
-                    "output_path": str(output_path),
-                    "target_count": 0,
-                    "resumed_existing": len(completed_sample_ids),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-        return
-
-    stats = Counter()
-    file_lock = threading.Lock()
-
-    concurrency_groups = {
-        get_concurrency_group(args.reflection_model_override or target.model)
-        for target, _ in evaluated_targets
-    }
-    concurrency_semaphores: dict[str, threading.Semaphore] = {}
-    for group in concurrency_groups:
-        if group.startswith("gemini::"):
-            model_name = group.split("::", 1)[1]
-            concurrency_semaphores[group] = threading.Semaphore(get_concurrency_limit(model_name))
-        else:
-            group_model = group.split("::", 1)[-1] if "::" in group else group
-            concurrency_semaphores[group] = threading.Semaphore(get_concurrency_limit(group_model))
-
-    max_workers = args.max_workers or max(1, sum(semaphore._value for semaphore in concurrency_semaphores.values()))
-
-    def run_with_limit(target: BackfillTarget, refreshed_eval: Any) -> dict[str, Any]:
-        reflection_model = args.reflection_model_override or target.model
-        group = get_concurrency_group(reflection_model)
-        semaphore = concurrency_semaphores[group]
-        semaphore.acquire()
-        try:
-            return process_target(target, refreshed_eval, sample_maps, config, args.reflection_model_override)
-        finally:
-            semaphore.release()
-
-    mode = "a" if output_path.exists() and args.resume else "w"
-    with output_path.open(mode, encoding="utf-8") as out:
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(run_with_limit, target, refreshed_eval)
-                for target, refreshed_eval in evaluated_targets
-            ]
-            for future in as_completed(futures):
-                record = future.result()
-                with file_lock:
-                    out.write(json.dumps(record, ensure_ascii=False) + "\n")
-                    out.flush()
-
-                stats["processed"] += 1
-                if record.get("status") == "missing_sample":
-                    stats["missing_sample"] += 1
-                elif record.get("status") == "error":
-                    stats["error"] += 1
-                else:
-                    reflection = record.get("reflection")
-                    if reflection and reflection.get("explanation"):
-                        stats["reflection_success"] += 1
-                    elif reflection is None:
-                        stats["reflection_missing"] += 1
-                    else:
-                        stats["reflection_no_explanation"] += 1
-
     print(
         json.dumps(
-            {
-                "output_path": str(output_path),
-                "discovered_count": len(targets),
-                "target_count": len(evaluated_targets),
-                "resumed_existing": len(completed_sample_ids),
-                "max_workers": max_workers,
-                "processed": stats["processed"],
-                "missing_sample": stats["missing_sample"],
-                "execution_correct": evaluation_stats["execution_correct"],
-                "execution_wrong": evaluation_stats["execution_wrong"],
-                "reflection_success": stats["reflection_success"],
-                "reflection_no_explanation": stats["reflection_no_explanation"],
-                "reflection_missing": stats["reflection_missing"],
-                "error": stats["error"],
-            },
+            run_reflection_backfill_targets(
+                targets=targets,
+                config=config,
+                path_config=path_config,
+                output_path=output_path,
+                resume=args.resume,
+                max_workers=args.max_workers,
+                reflection_model_override=args.reflection_model_override,
+            ),
             ensure_ascii=False,
             indent=2,
         )

@@ -38,6 +38,7 @@ from matplotlib.patches import Patch
 
 from src.data_loader.factory import DataLoaderFactory
 from src.scripts.historical_log_error_support import HistoricalLogErrorResolver, iter_latest_log_records
+from src.scripts.reporting_common import STRATEGY_COLOR_MAP, STRATEGY_DISPLAY_NAMES
 
 
 DIFFICULTY_ORDER = ["extra", "hard", "medium", "easy", "unknown"]
@@ -49,6 +50,14 @@ DIFFICULTY_LABELS = {
     "unknown": "Unknown",
 }
 DIFFICULTY_RANK = {name: idx for idx, name in enumerate(DIFFICULTY_ORDER)}
+
+DATASET_ORDER = ["spider", "bird", "cosql", "spider2"]
+DATASET_LABELS = {
+    "spider": "Spider",
+    "bird": "BIRD",
+    "cosql": "CoSQL",
+    "spider2": "Spider 2.0",
+}
 
 ERROR_FAMILY_ORDER = [
     "连接",
@@ -121,19 +130,37 @@ MECHANISM_ALIASES = {
 }
 
 STRATEGY_ORDER = [
-    "agent_heuristic",
-    "workflow",
     "baseline_direct",
+    "baseline_fewshot",
+    "baseline_fewshot_pro",
+    "baseline_cot",
+    "self_correction",
+    "workflow",
+    "agent_heuristic",
+    "agent_multi_role",
+    "framework_vanna",
 ]
 STRATEGY_LABELS = {
-    "agent_heuristic": "Agent",
-    "workflow": "工作流",
-    "baseline_direct": "直接",
+    "baseline_direct": STRATEGY_DISPLAY_NAMES.get("baseline_direct", "Direct"),
+    "baseline_fewshot": STRATEGY_DISPLAY_NAMES.get("baseline_fewshot", "Few-shot"),
+    "baseline_fewshot_pro": STRATEGY_DISPLAY_NAMES.get("baseline_fewshot_pro", "Few-shot Pro"),
+    "baseline_cot": "思维链",
+    "self_correction": STRATEGY_DISPLAY_NAMES.get("self_correction", "Self-Correction"),
+    "workflow": STRATEGY_DISPLAY_NAMES.get("workflow", "Workflow"),
+    "agent_heuristic": STRATEGY_DISPLAY_NAMES.get("agent_heuristic", "Agent"),
+    "agent_multi_role": STRATEGY_DISPLAY_NAMES.get("agent_multi_role", "Multi-Role Agent"),
+    "framework_vanna": STRATEGY_DISPLAY_NAMES.get("framework_vanna", "Vanna"),
 }
 STRATEGY_COLORS = {
-    "agent_heuristic": "#2b79b3",
-    "workflow": "#ff7f0e",
-    "baseline_direct": "#2ca02c",
+    "baseline_direct": STRATEGY_COLOR_MAP.get("baseline_direct", "#155eef"),
+    "baseline_fewshot": STRATEGY_COLOR_MAP.get("baseline_fewshot", "#06aed5"),
+    "baseline_fewshot_pro": STRATEGY_COLOR_MAP.get("baseline_fewshot_pro", "#7c3aed"),
+    "baseline_cot": "#667085",
+    "self_correction": STRATEGY_COLOR_MAP.get("self_correction", "#dc6803"),
+    "workflow": STRATEGY_COLOR_MAP.get("workflow", "#039855"),
+    "agent_heuristic": STRATEGY_COLOR_MAP.get("agent_heuristic", "#c4320a"),
+    "agent_multi_role": STRATEGY_COLOR_MAP.get("agent_multi_role", "#7a271a"),
+    "framework_vanna": STRATEGY_COLOR_MAP.get("framework_vanna", "#344054"),
 }
 
 MODEL_ORDER = [
@@ -185,6 +212,10 @@ MODEL_COLORS = {
     "gemini-3.1-pro-preview": "#127a20",
 }
 MODEL_RANK = {name: idx for idx, name in enumerate(MODEL_ORDER)}
+
+
+def dataset_sort_key(dataset: str) -> tuple[int, str]:
+    return (DATASET_ORDER.index(dataset) if dataset in DATASET_ORDER else len(DATASET_ORDER), dataset)
 
 
 def _get_present_model_order(rows: list[dict[str, Any]]) -> list[str]:
@@ -283,6 +314,10 @@ def map_error_to_family(label: str) -> str:
             "predicted sql is correct",
             "matches the gold",
             "should execute successfully",
+            "evaluation mismatch",
+            "annotation mismatch",
+            "gold annotation",
+            "gold query",
         ]
     ):
         return "评估/数据"
@@ -367,6 +402,21 @@ def map_error_to_family(label: str) -> str:
             "having",
             "execute one statement",
             "multiple statements",
+            "timeout",
+            "timed out",
+            "parse error",
+            "json parse",
+            "json decode",
+            "malformed sql",
+            "execution error",
+            "database error",
+            "sqlite",
+            "no such table",
+            "no such column",
+            "ambiguous column",
+            "no sql generated",
+            "failed to generate sql",
+            "tool call",
         ]
     ):
         return "结构"
@@ -420,7 +470,7 @@ def _append_unique_text(values: list[str], seen: set[str], candidate: Any) -> No
     seen.add(normalized)
 
 
-def _collect_record_error_texts(row: dict[str, Any]) -> list[str]:
+def collect_record_error_texts(row: dict[str, Any]) -> list[str]:
     output = row.get("output") or {}
     evaluation = output.get("evaluation") or {}
     reflection = output.get("reflection") or row.get("reflection") or {}
@@ -440,8 +490,8 @@ def _collect_record_error_texts(row: dict[str, Any]) -> list[str]:
     return values
 
 
-def _infer_error_family_from_record(row: dict[str, Any]) -> str | None:
-    for text in _collect_record_error_texts(row):
+def infer_error_family_from_record(row: dict[str, Any]) -> str | None:
+    for text in collect_record_error_texts(row):
         family = map_error_to_family(text)
         if family != "其他":
             return family
@@ -491,7 +541,7 @@ def build_ranked_rows(
                 attempts_by_sample[sample_id] += 1
                 sample_dataset[sample_id] = dataset or str(row.get("dataset") or "").strip()
                 if error_resolver.record_has_error(row, dataset or str(row.get("dataset") or "")):
-                    log_family = _infer_error_family_from_record(row)
+                    log_family = infer_error_family_from_record(row)
                     if log_family:
                         family_by_run[run_key] = log_family
                     errors_by_sample[sample_id] += 1
