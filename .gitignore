@@ -13,6 +13,7 @@ note.md
 tmp
 tmp.txt
 *.tmp
+*.claude
 
 # Python相关
 __pycache__/
