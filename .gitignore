@@ -14,6 +14,9 @@ tmp
 tmp.txt
 *.tmp
 *.claude
+memory_mcp_server.py
+memory_system
+.memory-system
 
 # Python相关
 __pycache__/
@@ -59,3 +62,9 @@ log/
 .DS_Store
 .env
 .env.local
+
+# 与运行代码无关的文档
+开发规则.md
+开发规则模板.md
+todo.md
+文档/
