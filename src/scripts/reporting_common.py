@@ -24,7 +24,7 @@ MODEL_ELO: dict[str, Optional[float]] = {
     "gemini-3.1-pro": 1493,
     "gemini-3.1-pro-preview": 1493,
     "gemini-3.1-flash-lite-preview": 1426,
-    "LongCat-Flash-Lite": 999,
+    "LongCat-Flash-Lite": 1300,
     "LongCat-Flash-Chat": 1421,
     "LongCat-Flash-Thinking": 1000,
     "LongCat-Flash-Thinking-2601": 1001,

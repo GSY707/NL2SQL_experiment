@@ -90,7 +90,7 @@ MODEL_ELO: dict[str, Optional[float]] = {
     "gemini-3.1-flash-lite-preview": 1426,  # 
 
     # ── LongCat ──────────────────────────────────────────────
-    "LongCat-Flash-Lite":         999,   # ← 请填写 ELO 分数
+    "LongCat-Flash-Lite":         1300,   # ← 请填写 ELO 分数
     "LongCat-Flash-Chat":         1421,   # 
     "LongCat-Flash-Thinking":     1000,   # ← 请填写 ELO 分数
     "LongCat-Flash-Thinking-2601": 1001,  # ← 请填写 ELO 分数

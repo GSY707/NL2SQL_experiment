@@ -45,7 +45,7 @@ OUTPUT_DIR = PROJECT / "report" / "charts" / "hypothesis_validation"
 
 # 模型Arena ELO(用于X轴排序, 代表模型能力)
 MODEL_ELO = {
-    "LongCat-Flash-Lite": 999,
+    "LongCat-Flash-Lite": 1300,
     "gemini-2.0-flash-lite": 1329,
     "gemini-2.5-flash-lite": 1368,
     "gemini-3.1-flash-lite-preview": 1426,
